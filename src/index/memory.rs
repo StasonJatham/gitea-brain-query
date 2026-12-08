@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Transaction, params};
 use serde_json::Value;
 
-use crate::index::valid_date;
+use super::valid_date;
 
 pub fn insert_text(tx: &Transaction<'_>, path: &str, title: &str, body: &str) -> Result<i64> {
     tx.prepare_cached("INSERT INTO memory VALUES (?, ?, ?, NULL)")?

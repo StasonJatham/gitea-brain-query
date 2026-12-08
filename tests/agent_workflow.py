@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 
-from benchmark import QUERY_TOKEN, accept, fixture, git, ready, request, service, wait_for
+from service_fixture import QUERY_TOKEN, accept, fixture, git, ready, request, service, wait_for
 
 
 def cli(binary, port, *args, token=QUERY_TOKEN, payload=None):

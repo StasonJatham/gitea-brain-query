@@ -43,15 +43,7 @@ python3 benchmarks/benchmark.py \
 
 This creates a disposable bare Git repository, a mock authenticated Gitea API and a loopback service. It reports latency, throughput, refresh time, archive traffic, index size and RSS. Use `--requests 0` for functional checks only, or pass `--settings` with additional TOML to compare configurations.
 
-## Git-to-query workflow
-
-```sh
-python3 benchmarks/agent_workflow.py \
-  --binary target/release/gitea-brain-query \
-  --scratch /path/to/disposable/storage --p95-budget-ms 1000
-```
-
-This fixture checks branch isolation, post-merge visibility, record provenance and recovery from a malformed memory update. It reports indexing delay separately from query latency.
+The Git-to-query integration check also reports indexing delay and CLI latency. [Development checks](../docs/development.md#run-the-checks)
 
 ## Compare two builds
 
@@ -79,25 +71,4 @@ To compare broad-search concurrency and batched targets:
 python3 benchmarks/compare.py \
   --before /path/to/old/binary --after target/release/gitea-brain-query \
   --scratch /path/to/disposable/storage --groups 100
-```
-
-## Compare with the legacy client
-
-Install PyYAML and supply the legacy module, repository and exact commit.
-
-```sh
-python3 benchmarks/compare_legacy.py \
-  --binary target/release/gitea-brain-query \
-  --legacy-client /path/to/bin/ops_brain.py \
-  --legacy-repo /path/to/approved/ops-brain-checkout \
-  --legacy-revision "$ACCEPTED_LEGACY_REVISION" \
-  --scratch /path/to/disposable/storage --samples 40
-```
-
-## Source checks
-
-```sh
-cargo fmt --all -- --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
 ```

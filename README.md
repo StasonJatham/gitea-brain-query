@@ -43,4 +43,8 @@ Use the same query token in the CLI environment. Set `BRAIN_QUERY_URL` to your H
 
 Use `query read` to open lines at a search result's commit and `query batch --stdin` to combine searches and lookups. Write through Git and use `query wait --revision SHA --timeout 20s` to wait for the accepted commit to become searchable.
 
+## Development
+
+Run `cargo test --locked` for unit tests. The development guide covers CI checks and release-binary testing. [Development guide](docs/development.md)
+
 [Configuration and HTTP API](docs/configuration.md) · [MIT license](LICENSE)

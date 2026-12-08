@@ -6,6 +6,7 @@ rust-version = "1.89"
 publish = false
 license = "MIT"
 description = "Fast Git-backed knowledge and memory queries for agents"
+repository = "https://github.com/StasonJatham/gitea-brain-query"
 
 [dependencies]
 anyhow = "1"
