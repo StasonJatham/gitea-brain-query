@@ -4,17 +4,17 @@ Give agents fast, authenticated search over a Git repository. The Rust service i
 
 ## Benchmark results
 
-Both clients received the same path, commit, and line range and printed byte-identical excerpts. Measured over HTTPS on real repository data.
+120 reads of real repository data per client. Both clients received the same file, commit, and line range and printed identical JSON.
 
 | Per pinned read | Direct Gitea API + extraction | Rust CLI `--compact` |
 | --- | ---: | ---: |
-| p95 latency | 64.17 ms | **4.62 ms** |
-| Mean client CPU | 38.96 ms | **2.28 ms** |
-| Peak client RSS | 23.74 MiB | **8.43 MiB** |
-| Raw HTTP response tokens | 3,033 | **317** |
-| Client output tokens | 250 | 250 |
+| Tokens returned to the agent | 250 | 250 |
+| Raw HTTP response tokens | 3,033 | 317 |
+| p95 latency | 64.17 ms | 4.62 ms |
+| Mean client CPU | 38.96 ms | 2.28 ms |
+| Peak client memory | 23.74 MiB | 8.43 MiB |
 
-For mixed search batches, `--compact` removed repeated source URLs and null fields and reduced output from **1,649 to 945 tokens** on average. [Benchmark details](benchmarks/RESULTS.md) · [Runtime optimization](PERFORMANCE.md)
+Gitea used its live HTTPS route. Rust used HTTPS on the same host over loopback. [Methodology](benchmarks/RESULTS.md)
 
 ## Quick start
 
