@@ -10,9 +10,9 @@ Give agents fast, authenticated search over a Git repository. The Rust service i
 | Mean client CPU time | 50.96 ms | 12.53 ms | **4.28 ms** |
 | Peak client RSS | 23.21 MiB | 7.84 MiB | **7.80 MiB** |
 | HTTP requests | 5 | 3 | **1** |
-| Raw Gitea response or Rust CLI output, mean tokens | 35,496 | 660 | **605** |
+| Mean client output tokens | 148 | 660 | 605 |
 
-160 runs per mode on the live Gitea host, using real documents, memory and catalog records at the same commit. Direct requests used the live HTTPS endpoint. The Rust service ran on loopback. The direct client could reduce its output to 148 tokens when given the exact paths, line number and excerpts in advance. [Full results and methodology](benchmarks/RESULTS.md)
+160 runs per mode on the live Gitea host using real data at the same commit. Direct requests used HTTPS and averaged **35,496 raw response tokens**. The direct client extracted 148 output tokens using paths, a line number and excerpts supplied in advance. The Rust service ran on loopback and searched for the evidence. [Full results and methodology](benchmarks/RESULTS.md)
 
 ## Quick start
 

@@ -2,7 +2,7 @@
 
 Measured on the production Gitea host against a real private repository. The direct client used the live HTTPS API. The Rust 0.2.0 candidate used a warmed SQLite snapshot and a loopback listener on the same host. Both paths returned evidence from the same commit.
 
-Each workflow retrieved one document excerpt, one memory record and one catalog target with its access record. Direct Gitea fetched the branch revision and four pinned raw files over one connection. It started with known paths and a known line number. The Rust client searched for the document and memory record and resolved the target by ID. The batch ran those same three operations against one snapshot.
+Each workflow retrieved one document excerpt, one memory record and one catalog target with its access record. The direct client fetched the branch revision and four pinned raw files using one HTTP client per workflow. It started with known paths and a known line number. The Rust client searched for the document and memory record and resolved the target by ID. The batch ran those same three operations against one snapshot.
 
 | Metric | Direct Gitea API | Separate Rust CLI calls | Rust batch |
 | --- | ---: | ---: | ---: |
