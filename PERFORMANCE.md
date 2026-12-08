@@ -73,6 +73,23 @@ python3 scripts/benchmark.py \
 
 Rust unit tests cover score ordering, cutoff ties, query quoting, snapshot rotation, cache expiry and archive byte limits. The source integration test covers authenticated queries, Git and Gitea source parity, refresh failure and recovery, stale expiry, startup from a cached index and removal of abandoned staging files. The audit benchmark compares response fingerprints between builds and reports request counts for each workload. Production GitBrain deployment and LAN latency are separate verification steps.
 
+## Agent Git workflow and CLI latency
+
+The release binary passed the Git workflow test with 4,600 documents and 4,600
+memory records. A pushed feature branch stayed outside the index. After its
+merge into `main`, the first successful queries for both new records arrived
+1.34 s after the local push began. The fixture checks the branch every second.
+
+| CLI workload | p95 | Slowest of 40 |
+| --- | ---: | ---: |
+| Documents | 90.01 ms | 90.33 ms |
+| Memory | 89.91 ms | 90.43 ms |
+| Broad memory | 90.29 ms | 94.04 ms |
+
+These are loopback measurements from fresh Rust CLI processes with Rust 1.96 on
+Apple M4. Reproduce them with the [agent workflow test](README.md#reproduce-the-agent-workflow)
+and set `--p95-budget-ms 1000` to enforce a sub-second p95.
+
 ## Earlier comparisons
 
 ### Measured on Apple M4

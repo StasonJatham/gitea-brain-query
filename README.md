@@ -63,25 +63,43 @@ Every successful query includes the indexed commit and a `stale` flag. An unavai
 
 ## Write through Git
 
-Make edits in a writable checkout using your usual Git credentials and branch
-protection. The query token carries read access to the index. The indexer follows
-its configured branch, so changes become searchable after the branch advances
-and the refresh completes. Use `query status` to confirm the indexed SHA.
+Give the agent its usual Git write credential for a writable checkout. The
+agent edits files, commits them and pushes a branch for review. The query token
+only grants read access to searches.
 
 ```sh
 git switch -c agent/add-handoff
-git add memory/handoff.jsonl
+# Update docs/deploy.md and add a record to memory/handoff.jsonl.
+git add docs/deploy.md memory/handoff.jsonl
 git commit -m "docs: record deployment handoff"
 git push -u origin HEAD
-# Merge through the normal review workflow if the indexed branch is protected.
 ```
 
-To reproduce the Git-to-query flow with a disposable bare repository, run
-the following after a release build.
+Include the relevant directories under `include.documents` and `include.memory`.
+Once the change merges into the configured branch, use
+`gitea-brain-query query status` to confirm that its indexed SHA is the merged
+commit. Then search the new content with `query docs` or `query memory`. The time
+for a new revision to appear depends on the refresh interval and indexing time.
+Query latency is measured separately.
+
+### Reproduce the agent workflow
+
+After a release build, run the integration test with a writable scratch directory.
+It creates a bare repo and synthetic knowledge, pushes a branch, verifies that
+the branch content stays out of search, merges it into `main` and confirms that
+both corpora return the new commit. No Gitea account or real credentials are
+needed.
 
 ```sh
-python3 scripts/agent_workflow.py   --binary target/release/gitea-brain-query   --scratch /path/to/disposable/storage
+python3 scripts/agent_workflow.py \
+  --binary target/release/gitea-brain-query \
+  --scratch /path/to/disposable/storage \
+  --p95-budget-ms 1000
 ```
+
+The test reports document and memory query latency separately from the time to
+index the merged commit. It also checks that a malformed memory update preserves
+the last good snapshot and that a valid follow-up restores freshness.
 
 ## Index and tuning
 

@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 
-from benchmark import QUERY_TOKEN, accept, fixture, ready, request_once, service, wait_for
+from benchmark import QUERY_TOKEN, accept, fixture, git, ready, request, service, wait_for
 
 
 def cli(binary, port, *args, token=QUERY_TOKEN):
@@ -81,13 +81,44 @@ def run(args, root):
         assert query(args.binary, port, "docs", "memorykey00000")["result"] == []
         assert query(args.binary, port, "memory", "lookupkey00000")["result"] == []
 
+        branch = "agent/add-handoff"
+        git("-C", work, "switch", "-c", branch)
+        new_doc = work / "docs" / "new-handoff.md"
+        new_doc.write_text("# Deployment handoff\n\nNewdocsig added via Git.\n")
         with ledger.open("a") as stream:
             stream.write(json.dumps({"id": "new-note", "summary": "Newpushsignature added via Git."}) + "\n")
-        second = accept(work, "Record a new memory with normal Git")
+        git("-C", work, "add", "docs/new-handoff.md", "memory/history.jsonl")
+        git("-C", work, "commit", "-m", "Record deployment handoff")
+        git("-C", work, "push", "-u", "fixture", "HEAD")
+
+        pushed_at = int(time.time())
+
+        def checked_after_push(client):
+            code, status, _ = request(client, "/v1/status")
+            return code == 200 and (status["last_checked_at"] or 0) > pushed_at
+
+        wait_for(port, checked_after_push)
+        for corpus, term in (("docs", "newdocsig"), ("memory", "newpushsignature")):
+            before_merge = query(args.binary, port, corpus, term)
+            assert before_merge["revision"] == first and not before_merge["result"], before_merge
+
+        git("-C", work, "switch", "main")
+        git("-C", work, "merge", "--no-ff", branch, "-m", "Merge deployment handoff")
+        second = git("-C", work, "rev-parse", "HEAD").decode().strip()
+        merge_started = time.perf_counter_ns()
+        git("-C", work, "push", "fixture", "main")
         wait_for(port, lambda client: ready(client, second))
+
+        published_doc = query(args.binary, port, "docs", "newdocsig")
         new = query(args.binary, port, "memory", "newpushsignature")
-        assert new["revision"] == second and not new["stale"], new
+        visibility_ms = round((time.perf_counter_ns() - merge_started) / 1e6, 3)
+        assert published_doc["revision"] == new["revision"] == second
+        assert not published_doc["stale"] and not new["stale"]
+        assert published_doc["result"][0]["url"].endswith(f"/commit/{second}/docs/new-handoff.md")
         assert new["result"][0]["line"] == args.memory_records + 1, new
+        assert new["result"][0]["url"].endswith(
+            f"/commit/{second}/memory/history.jsonl#L{args.memory_records + 1}"
+        )
 
         if not args.skip_recovery:
             verified_content = ledger.read_text()
@@ -95,7 +126,6 @@ def run(args, root):
                 stream.write("{bad-json\n")
             broken = accept(work, "Validate failure with malformed memory")
             def failed(client):
-                from benchmark import request
                 _, state, _ = request(client, "/v1/status")
                 return state["refresh_failed"] and state["upstream_revision"] == broken
             wait_for(port, failed)
@@ -107,7 +137,11 @@ def run(args, root):
         result = {
             "docs": args.docs, "memory_records": args.memory_records,
             "ledger_bytes": ledger.stat().st_size,
-            "verified": "auth, corpus isolation, commit/line provenance, Git push, visibility on indexed revision",
+            "verified": (
+                "auth, corpus isolation, commit/line provenance, branch push isolation, "
+                "document and memory visibility after merge"
+            ),
+            "main_push_to_query_visibility_ms": visibility_ms,
         }
         if not args.skip_recovery:
             result["verified"] += ", malformed update preserves last good data and recovers after repair"
@@ -118,6 +152,13 @@ def run(args, root):
                 "broad_memory": measure(args.binary, port, lambda _: ("memory", "checkpoint recovery"), args.samples),
             }
         print(json.dumps(result, indent=2))
+        if args.p95_budget_ms is not None:
+            over_budget = [
+                corpus for corpus, metrics in result["cli"].items()
+                if metrics["p95_ms"] > args.p95_budget_ms
+            ]
+            if over_budget:
+                raise SystemExit(f"CLI p95 exceeds {args.p95_budget_ms:g} ms for: {', '.join(over_budget)}")
 
 
 def main():
@@ -127,10 +168,15 @@ def main():
     parser.add_argument("--docs", type=int, default=4600)
     parser.add_argument("--memory-records", type=int, default=4600)
     parser.add_argument("--samples", type=int, default=40)
+    parser.add_argument("--p95-budget-ms", type=float, help="Fail if any CLI workload exceeds this p95")
     parser.add_argument("--skip-recovery", action="store_true")
     args = parser.parse_args()
     if args.docs < 2 or args.memory_records < 1 or args.samples < 0:
         parser.error("require at least two docs, one memory record and a nonnegative sample count")
+    if args.p95_budget_ms is not None and (
+        not math.isfinite(args.p95_budget_ms) or args.p95_budget_ms <= 0 or args.samples == 0
+    ):
+        parser.error("--p95-budget-ms requires a positive finite budget and at least one sample")
     with tempfile.TemporaryDirectory(prefix="brain-agent-workflow-", dir=args.scratch) as root:
         run(args, Path(root))
 
