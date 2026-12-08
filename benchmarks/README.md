@@ -6,11 +6,31 @@ See [benchmark results](RESULTS.md) for the published measurements. Run the comm
 cargo build --release --locked
 ```
 
-## Live Gitea API comparison
+## Matched pinned-read comparison
+
+Run the query service against the same revision as Gitea. Set `BENCHMARK_GITEA_TOKEN` and `BRAIN_QUERY_TOKEN` from your secret store. Install tiktoken and put the external `time` command on `PATH`.
+
+Create a private JSON file with paths and line ranges from your repository. Use a range of document sizes.
+
+```json
+[{"path":"docs/recovery.md","start_line":2,"end_line":12}]
+```
+
+```sh
+python3 benchmarks/pinned_read.py \
+  --binary target/release/gitea-brain-query --scratch /path/to/disposable/storage \
+  --scenario-file /path/to/reads.json --revision "$REVISION" \
+  --gitea-url https://gitea.example.org --gitea-repository team/knowledge \
+  --query-url https://query.example.org --samples 120 --rss-samples 24
+```
+
+The harness checks that both clients emit identical excerpts and provenance. It counts the raw Gitea response separately from the extracted client output.
+
+## Search workflow with known source paths
 
 Run the query service against the same Gitea branch as the direct client. Install PyYAML and tiktoken, and make the external `time` command available on `PATH`. Supply `BENCHMARK_GITEA_TOKEN` and `BRAIN_QUERY_TOKEN` through your secret store.
 
-Create a private JSON file with one or more workflows. Match each document and memory query to its expected first search hit. The direct client uses the known paths and line numbers to retrieve equivalent evidence at the same commit.
+Create a private JSON file with one or more workflows. Match each document and memory query to its expected first search hit. The direct client needs paths, lines, and excerpts in advance. Use this harness to verify the evidence and measure the two workflows separately.
 
 ```json
 [

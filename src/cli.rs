@@ -1,14 +1,14 @@
 use std::{
+    borrow::Cow,
     env,
     error::Error,
     fmt,
     io::{self, Read, Write},
-    thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{StatusCode, Url, blocking::Client, header};
+use reqwest::{Client, StatusCode, Url, header};
 use serde::Deserialize;
 use serde_json::{Map, Value, json, value::RawValue};
 
@@ -31,13 +31,14 @@ pub const USAGE: &str = "Usage:
   gitea-brain-query query read PATH --at REV --lines START:END
   gitea-brain-query query batch --stdin
   gitea-brain-query query wait --revision SHA --timeout 20s
+  gitea-brain-query query --compact [--snippet-chars N] COMMAND [ARGS]
 
 Query settings:
   BRAIN_QUERY_URL         Service URL (default http://127.0.0.1:8080)
   BRAIN_QUERY_TOKEN       Query service bearer token
   BRAIN_QUERY_TIMEOUT_MS  Request timeout (default 900 ms)";
 
-const MAX_REPLY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BATCH_BYTES: u64 = 32 * 1024;
 const MAX_BATCH_REQUESTS: usize = 16;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -168,27 +169,100 @@ pub fn report_error(error: &anyhow::Error) {
 }
 
 pub fn query(args: Vec<String>) -> Result<()> {
-    if let Some(help) = help(&args) {
+    let (compact, args) = match args.as_slice() {
+        [flag, rest @ ..] if flag == "--compact" => {
+            let (limit, command) = match rest {
+                [option, limit, command @ ..] if option == "--snippet-chars" => {
+                    let limit: usize =
+                        limit.parse().context("--snippet-chars requires a number")?;
+                    ensure!((1..=320).contains(&limit), "--snippet-chars must be 1–320");
+                    (limit, command)
+                }
+                _ => (320, rest),
+            };
+            (Some(limit), command)
+        }
+        rest => (None, rest),
+    };
+    if let Some(help) = help(args) {
         println!("{help}");
         return Ok(());
     }
 
-    let response = match parse(&args)? {
+    let command = parse(args)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| QueryError::new("invalid_configuration", "cannot initialize query client"))?;
+    let response = runtime.block_on(execute(command))?;
+    let output = match compact {
+        Some(limit) => {
+            let mut response: Value = serde_json::from_slice(&response).map_err(|_| {
+                QueryError::new("invalid_response", "invalid JSON from query service")
+            })?;
+            if let Some(result) = response.get_mut("result") {
+                compact_result(result, limit);
+            }
+            Cow::Owned(
+                serde_json::to_string(&response).context("serialize compact query response")?,
+            )
+        }
+        None => {
+            let raw: &RawValue = serde_json::from_slice(&response).map_err(|_| {
+                QueryError::new("invalid_response", "invalid JSON from query service")
+            })?;
+            Cow::Borrowed(raw.get())
+        }
+    };
+    writeln!(io::stdout().lock(), "{output}")
+        .map_err(|_| QueryError::new("output_error", "cannot write query output"))?;
+    Ok(())
+}
+
+fn compact_result(result: &mut Value, limit: usize) {
+    match result {
+        Value::Array(items) => {
+            for item in items {
+                compact_result(item, limit);
+            }
+        }
+        Value::Object(fields) => {
+            fields.retain(|name, value| name != "url" && !value.is_null());
+            if let Some(Value::String(snippet)) = fields.get_mut("snippet")
+                && let Some((end, _)) = snippet.char_indices().nth(limit)
+                && let Some((last, _)) = snippet[..end].char_indices().next_back()
+            {
+                snippet.truncate(last);
+                snippet.push('…');
+            }
+            for name in ["result", "access"] {
+                if let Some(value) = fields.get_mut(name) {
+                    compact_result(value, limit);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn execute(command: Command) -> Result<Vec<u8>> {
+    match command {
         Command::Request(endpoint, payload) => {
             let payload = payload.map(|body| body.to_string().into_bytes());
-            QueryClient::from_env()?.request(endpoint, payload, None)?
+            QueryClient::from_env()?
+                .request(endpoint, payload, None)
+                .await
         }
         Command::Batch => {
             let payload = read_batch(io::stdin().lock())?;
-            QueryClient::from_env()?.request("batch", Some(payload), None)?
+            QueryClient::from_env()?
+                .request("batch", Some(payload), None)
+                .await
         }
-        Command::Wait { revision, timeout } => QueryClient::from_env()?.wait(&revision, timeout)?,
-    };
-    let raw: &RawValue = serde_json::from_slice(&response)
-        .map_err(|_| QueryError::new("invalid_response", "invalid JSON from query service"))?;
-    writeln!(io::stdout().lock(), "{}", raw.get())
-        .map_err(|_| QueryError::new("output_error", "cannot write query output"))?;
-    Ok(())
+        Command::Wait { revision, timeout } => {
+            QueryClient::from_env()?.wait(&revision, timeout).await
+        }
+    }
 }
 
 fn help(args: &[String]) -> Option<&'static str> {
@@ -269,6 +343,8 @@ impl QueryClient {
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
+            // A validated loopback HTTP URL cannot reach HTTPS with redirects disabled.
+            .tls_built_in_root_certs(url.scheme() == "https")
             .timeout(timeout)
             .build()
             .map_err(|_| {
@@ -282,7 +358,7 @@ impl QueryClient {
         })
     }
 
-    fn request(
+    async fn request(
         &self,
         endpoint: &str,
         payload: Option<Vec<u8>>,
@@ -300,33 +376,48 @@ impl QueryClient {
         if let Some(timeout) = timeout {
             request = request.timeout(timeout.min(self.timeout));
         }
-        let response = request
+        let mut response = request
             .bearer_auth(&self.token)
             .send()
+            .await
             .map_err(|error| QueryError::from_transport(&error))?;
         let status = response.status();
+        let limit = if status.is_success() {
+            MAX_REPLY_BYTES
+        } else {
+            4096
+        };
         let mut body = Vec::new();
-        if !status.is_success() {
-            if response.take(4096).read_to_end(&mut body).is_err() {
-                body.clear();
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(_) if !status.is_success() => {
+                    body.clear();
+                    break;
+                }
+                Err(error) => return Err(QueryError::from_transport(&error).into()),
+            };
+            let remaining = limit - body.len();
+            if status.is_success() && chunk.len() > remaining {
+                return Err(QueryError::new(
+                    "response_too_large",
+                    "query response exceeded the size limit",
+                )
+                .into());
             }
-            return Err(QueryError::from_response(status, &body).into());
+            body.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+            if !status.is_success() && body.len() == limit {
+                break;
+            }
         }
-        response
-            .take(MAX_REPLY_BYTES + 1)
-            .read_to_end(&mut body)
-            .map_err(|error| QueryError::from_transport(&error))?;
-        if body.len() as u64 > MAX_REPLY_BYTES {
-            return Err(QueryError::new(
-                "response_too_large",
-                "query response exceeded the size limit",
-            )
-            .into());
+        if !status.is_success() {
+            return Err(QueryError::from_response(status, &body).into());
         }
         Ok(body)
     }
 
-    fn wait(&self, revision: &str, timeout: Duration) -> Result<Vec<u8>> {
+    async fn wait(&self, revision: &str, timeout: Duration) -> Result<Vec<u8>> {
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -338,7 +429,7 @@ impl QueryClient {
                 .into());
             }
 
-            match self.request("status", None, Some(remaining)) {
+            match self.request("status", None, Some(remaining)).await {
                 Ok(response) => {
                     let status: IndexStatus<'_> =
                         serde_json::from_slice(&response).map_err(|_| {
@@ -357,7 +448,10 @@ impl QueryClient {
                         .is_some_and(|error| error.retryable) => {}
                 Err(error) => return Err(error),
             }
-            thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+            tokio::time::sleep(
+                POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+            )
+            .await;
         }
     }
 }
@@ -605,6 +699,24 @@ fn read_batch(input: impl Read) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_results_keep_provenance_fields_and_bound_unicode_snippets() {
+        let mut results = json!([
+            {"op":"docs","result":[{"path":"guide.md","url":"https://example.org/guide.md","snippet":"é水αb"}]},
+            {"op":"target","result":{"path":"target.yaml","name":null,"access":[{"path":"access.yaml","method":"ssh","url":"https://example.org/access.yaml"}]}},
+            {"op":"read","error":"revision_mismatch","http_status":409},
+        ]);
+        compact_result(&mut results, 3);
+        assert_eq!(
+            results,
+            json!([
+                {"op":"docs","result":[{"path":"guide.md","snippet":"é水…"}]},
+                {"op":"target","result":{"path":"target.yaml","access":[{"path":"access.yaml","method":"ssh"}]}},
+                {"op":"read","error":"revision_mismatch","http_status":409},
+            ])
+        );
+    }
 
     fn request(args: &[&str]) -> Result<(&'static str, Option<Value>)> {
         match parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())? {

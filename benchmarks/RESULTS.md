@@ -1,24 +1,24 @@
 # Live Gitea benchmark
 
-Measured on the production Gitea host against a real private repository. The direct client used the live HTTPS API. The Rust 0.2.0 candidate used a warmed SQLite snapshot and a loopback listener on the same host. Both paths returned evidence from the same commit.
+Each client received the same repository path, full commit SHA, and line range. The direct client fetched the pinned raw file from Gitea over HTTPS and extracted the requested lines. The Rust client read the same lines from an isolated query service over loopback HTTPS on the production Gitea host. Both printed byte-identical JSON with the excerpt and its provenance.
 
-Each workflow retrieved one document excerpt, one memory record and one catalog target with its access record. The direct client fetched the branch revision and four pinned raw files using one HTTP client per workflow. It started with known paths and a known line number. The Rust client searched for the document and memory record and resolved the target by ID. The batch ran those same three operations against one snapshot.
+| Per pinned read | Direct Gitea API + extraction | Rust CLI `--compact` |
+| --- | ---: | ---: |
+| p50 client latency | 58.298 ms | 4.235 ms |
+| p95 client latency | 64.169 ms | 4.616 ms |
+| p99 client latency | 71.381 ms | 5.002 ms |
+| Timed reads/s | 17.0 | 237.9 |
+| Mean client CPU | 38.964 ms | 2.275 ms |
+| Peak client RSS | 23.742 MiB | 8.430 MiB |
+| HTTP requests | 1 | 1 |
+| Mean raw HTTP response bytes | 13,940.3 | 1,177.0 |
+| Mean raw HTTP response tokens | 3,032.8 | 317.2 |
+| Mean extracted client output tokens | 250.2 | 250.2 |
 
-| Metric | Direct Gitea API | Separate Rust CLI calls | Rust batch |
-| --- | ---: | ---: | ---: |
-| Median elapsed time | 100.604 ms | 13.417 ms | 4.496 ms |
-| p95 elapsed time | 125.451 ms | 16.219 ms | 5.576 ms |
-| Mean client CPU per workflow | 50.962 ms | 12.534 ms | 4.278 ms |
-| Mean daemon CPU per workflow | 14.438 ms | 0.438 ms | 0.188 ms |
-| Peak client process RSS | 23.211 MiB | 7.836 MiB | 7.797 MiB |
-| Peak sampled daemon RSS | 182.4 MiB | 10.0 MiB | 10.0 MiB |
-| HTTP requests per workflow | 5 | 3 | 1 |
-| Mean HTTP response body bytes | 137,138.5 | 1,914 | 1,833 |
-| Mean client stdout tokens | 147.5 | 659.5 | 604.5 |
-| Mean raw Gitea HTTP response tokens | 35,496 | — | — |
+The benchmark ran 120 reads per client across 12 documents sampled by size. Client timings include a fresh process, HTTPS request, and extraction. RSS was measured in 24 separate runs. The direct Python client used Gitea's live routed endpoint and the Rust CLI used a local HTTPS listener. The comparison measures those workflows and includes their transport and client costs. Both clients used the same trust bundle. Tokens were counted with `o200k_base`.
 
-- **Timing.** Four real workflows, 160 sequential runs per mode after warm-up, and 24 further runs per mode for RSS. Elapsed time includes fresh CLI process startup, requests, local extraction by the Python direct client, and result decoding. Index builds were outside the timed runs.
-- **Resources.** Client CPU includes user and system time from the client subprocesses. Daemon CPU and RSS cover the Gitea process or the Rust service process. Proxy and child process usage are outside the daemon measurements. The live Gitea process also serves other traffic.
-- **Context size.** Counts use `o200k_base`. The raw Gitea bodies averaged 35,496 tokens. The direct client reduced them to 147.5 tokens using the excerpts and paths supplied by the workflow. The batch returned 604.5 tokens with ranked snippets, structured metadata and commit-pinned links.
+## Compact search batches
 
-These figures include the transport used by each workflow. They describe the measured host and clients. [Reproduce the comparison on your own repository](README.md#live-gitea-api-comparison)
+The same 32 mixed batches searched for documents and memory and looked up a target. Standard JSON averaged **1,649.2 tokens**. `--compact` averaged **944.6 tokens** after omitting repeated URLs and null fields. Adding `--snippet-chars 80` averaged **832.0 tokens** and shortened the excerpts. The compact output retains the revision, source paths, and line numbers so agents can fetch more text when needed.
+
+[Reproduce the matched read benchmark](README.md#matched-pinned-read-comparison) · [Before-and-after runtime measurements](../PERFORMANCE.md)

@@ -4,15 +4,17 @@ Give agents fast, authenticated search over a Git repository. The Rust service i
 
 ## Benchmark results
 
-| Per workflow | Direct Gitea API | Separate Rust CLI calls | Rust batch |
-| --- | ---: | ---: | ---: |
-| p95 latency | 125.45 ms | 16.22 ms | **5.58 ms** |
-| Mean client CPU time | 50.96 ms | 12.53 ms | **4.28 ms** |
-| Peak client RSS | 23.21 MiB | 7.84 MiB | **7.80 MiB** |
-| HTTP requests | 5 | 3 | **1** |
-| Mean client output tokens | 148 | 660 | 605 |
+Both clients received the same path, commit, and line range and printed byte-identical excerpts. Measured over HTTPS on real repository data.
 
-160 runs per mode on the live Gitea host using real data at the same commit. Direct requests used HTTPS and averaged **35,496 raw response tokens**. The direct client extracted 148 output tokens using paths, a line number and excerpts supplied in advance. The Rust service ran on loopback and searched for the evidence. [Full results and methodology](benchmarks/RESULTS.md)
+| Per pinned read | Direct Gitea API + extraction | Rust CLI `--compact` |
+| --- | ---: | ---: |
+| p95 latency | 64.17 ms | **4.62 ms** |
+| Mean client CPU | 38.96 ms | **2.28 ms** |
+| Peak client RSS | 23.74 MiB | **8.43 MiB** |
+| Raw HTTP response tokens | 3,033 | **317** |
+| Client output tokens | 250 | 250 |
+
+For mixed search batches, `--compact` removed repeated source URLs and null fields and reduced output from **1,649 to 945 tokens** on average. [Benchmark details](benchmarks/RESULTS.md) · [Runtime optimization](PERFORMANCE.md)
 
 ## Quick start
 
@@ -36,7 +38,7 @@ Set `[source]` to a bare Git repository or your Gitea instance. Choose paths und
 Use the same query token in the CLI environment. Set `BRAIN_QUERY_URL` to your HTTPS endpoint when connecting remotely.
 
 ```sh
-./target/release/gitea-brain-query query docs "database recovery" --limit 5
+./target/release/gitea-brain-query query --compact docs "database recovery" --limit 5
 ./target/release/gitea-brain-query query memory "deployment rollback" --limit 5
 ./target/release/gitea-brain-query query status
 ```

@@ -36,6 +36,8 @@ Set `BRAIN_QUERY_TOKEN` from your secret store in both the server and client env
 
 Replace `SHA` with a full commit hash. For `revision_mismatch`, search again to get the active revision. Use `--help` on each command for filters and limits. Git still handles writes.
 
+Put `--compact` before a command to omit repeated source URLs and null fields from its JSON output. The revision, paths, lines, and result data are retained. Add `--snippet-chars N` after `--compact` to shorten search excerpts when context is limited. Pin an exact `read` when you need more text.
+
 `refresh_seconds` controls how often the service checks for changes. Set `max_stale_seconds = 0` to refuse queries when the current upstream commit cannot be verified.
 
 <details>

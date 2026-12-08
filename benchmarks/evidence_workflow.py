@@ -162,7 +162,8 @@ def measure(args, env, cases, workflow, verify, size_field, count_output, pid=No
     client_peak, service_peak = profile_rss(args, env, cases, workflow, pid)
     elapsed.sort()
     result = {
-        **{f"p{p}_ms": round(elapsed[math.ceil(args.samples * p / 100) - 1], 3) for p in (50, 95)},
+        **{f"p{p}_ms": round(elapsed[math.ceil(args.samples * p / 100) - 1], 3) for p in (50, 95, 99)},
+        "workflows_per_second": round(args.samples * 1000 / sum(elapsed), 1),
         "mean_client_subprocess_cpu_ms": round(client_cpu * 1000 / args.samples, 3),
         "mean_service_cpu_ms": round(service_cpu * 1000 / args.samples, 3)
         if service_cpu is not None else None,

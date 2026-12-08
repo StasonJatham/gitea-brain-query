@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use axum_server::tls_rustls::RustlsConfig;
+use axum_server::{accept::NoDelayAcceptor, tls_rustls::RustlsConfig};
 use tokio::{net::TcpListener, sync::oneshot};
 
 use crate::{
@@ -126,8 +126,9 @@ pub(super) async fn serve(path: &Path) -> Result<()> {
     let router = api::router(app);
     let server = if let Some(tls) = tls {
         let handle = axum_server::Handle::new();
-        let server =
-            axum_server::from_tcp_rustls(listener.into_std()?, tls)?.handle(handle.clone());
+        let server = axum_server::from_tcp_rustls(listener.into_std()?, tls)?
+            .map(|acceptor| acceptor.acceptor(NoDelayAcceptor::new()))
+            .handle(handle.clone());
         let signal = tokio::spawn(async move {
             shutdown().await;
             let _ = stop.send(());
