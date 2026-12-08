@@ -117,14 +117,15 @@ def run(args, root):
             failed_read(denied_path, first, "1:1", "source_not_found")
         failed_read(authority_source, first, "99:100", "source_line_not_found")
 
-        mixed = cli(args.binary, port, "batch", "--stdin", payload=json.dumps({"requests": [
+        operations = [
             {"op": "docs", "query": "fixtureapproval", "path": "docs", "authority": "current"},
             {"op": "memory", "query": "checkpoint recovery", "target": "system-0", "status": "active",
              "since": "2026-01-02"},
             {"op": "target", "query": "system-0"},
             {"op": "read", "path": authority_source, "revision": first, "start_line": 3, "end_line": 3},
             {"op": "target", "query": "not-a-fixture-target"},
-        ]}).encode())
+        ]
+        mixed = cli(args.binary, port, "batch", "--stdin", payload=json.dumps({"requests": operations}).encode())
         assert mixed.returncode == 0, mixed.stderr
         batch = json.loads(mixed.stdout)
         assert batch["revision"] == first and not batch["stale"]
@@ -134,6 +135,11 @@ def run(args, root):
         assert batch["result"][2]["result"]["id"] == "system-0"
         assert batch["result"][3]["result"] == excerpt["result"]
         assert batch["result"][4] == {"op": "target", "error": "target_not_found", "http_status": 404}
+        cached_requests = [operation for operation in operations if operation["op"] != "read"]
+        cached = cli(args.binary, port, "batch", "--stdin", payload=json.dumps({"requests": cached_requests}).encode())
+        assert cached.returncode == 0, cached.stderr
+        expected = dict(batch, result=[item for item in batch["result"] if item["op"] != "read"])
+        assert json.loads(cached.stdout) == expected
 
         branch = "agent/add-handoff"
         git("-C", work, "switch", "-c", branch)

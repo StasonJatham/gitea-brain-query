@@ -16,7 +16,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 use subtle::ConstantTimeEq;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::{
     config::{Config, safe_path},
@@ -209,6 +209,27 @@ enum BatchItem {
     },
 }
 
+impl BatchItem {
+    fn new(op: &'static str, result: Result<BatchValue, ApiError>) -> Self {
+        match result {
+            Ok(result) => Self::Found { op, result },
+            Err(ApiError(status, error)) => Self::Error {
+                op,
+                error,
+                http_status: status.as_u16(),
+            },
+        }
+    }
+}
+
+enum BatchWork {
+    Ready(BatchItem),
+    Search(&'static str, SearchKey),
+    Target(TargetQuery),
+    Targets(BatchTargetQuery),
+    Read(ReadRequest),
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TargetQuery {
@@ -330,15 +351,19 @@ fn active_snapshot(app: &App) -> Result<(Arc<Snapshot>, bool), ApiError> {
     ))
 }
 
+fn query_permit(app: &App) -> Result<OwnedSemaphorePermit, ApiError> {
+    Arc::clone(&app.permits)
+        .try_acquire_owned()
+        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "query_capacity"))
+}
+
 async fn execute<T: Send + 'static>(
     app: Arc<App>,
     target_only: bool,
     query: impl FnOnce(&Snapshot, Option<&Url>) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<Json<QueryResult<T>>, ApiError> {
     let (index, stale) = active_snapshot(&app)?;
-    let permit = Arc::clone(&app.permits)
-        .try_acquire_owned()
-        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "query_capacity"))?;
+    let permit = query_permit(&app)?;
     if target_only && index.targets_are_cached() {
         let _permit = permit;
         let result = query(&index, app.web.as_ref())?;
@@ -432,9 +457,7 @@ async fn share_search(app: Arc<App>, index: Arc<Snapshot>, key: FlightKey) -> Se
         if let Some(receiver) = searches.get(&key) {
             receiver.clone()
         } else {
-            let permit = Arc::clone(&app.permits)
-                .try_acquire_owned()
-                .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "query_capacity"))?;
+            let permit = query_permit(&app)?;
             let (sender, receiver) = watch::channel(None);
             searches.insert(key.clone(), receiver.clone());
             let app = Arc::clone(&app);
@@ -585,22 +608,84 @@ async fn read_document(
     .await
 }
 
-fn batch_search(
+fn prepare_batch_search(
     index: &Snapshot,
-    web: Option<&Url>,
     request: Search,
     corpus: Corpus,
     memory_enabled: bool,
-    expires: Instant,
-) -> Result<BatchValue, ApiError> {
-    let search = request.into_key(corpus)?;
+) -> BatchWork {
+    let op = if corpus == Corpus::Docs {
+        "docs"
+    } else {
+        "memory"
+    };
+    let search = match request.into_key(corpus) {
+        Ok(search) => search,
+        Err(error) => return BatchWork::Ready(BatchItem::new(op, Err(error))),
+    };
     if corpus == Corpus::Memory && !memory_enabled {
-        return empty_search().map(BatchValue::Json);
+        return BatchWork::Ready(BatchItem::new(op, empty_search().map(BatchValue::Json)));
     }
-    index
-        .search(search, web, expires)
-        .map(BatchValue::Json)
-        .map_err(ApiError::from_query)
+    match index.cached(&search) {
+        Some(result) => BatchWork::Ready(BatchItem::new(op, Ok(BatchValue::Json(result)))),
+        None => BatchWork::Search(op, search),
+    }
+}
+
+fn batch_target(
+    index: &Snapshot,
+    request: &TargetQuery,
+    web: Option<&Url>,
+) -> Result<BatchValue, ApiError> {
+    let query = target_id(&request.query)?;
+    lookup_error(index.target(query, web).map_err(ApiError::from_query)?).map(BatchValue::Json)
+}
+
+impl BatchWork {
+    fn prepare(operation: BatchOperation, index: &Snapshot, app: &App) -> Self {
+        match operation {
+            BatchOperation::Docs(request) => {
+                prepare_batch_search(index, request, Corpus::Docs, app.memory_enabled)
+            }
+            BatchOperation::Memory(request) => {
+                prepare_batch_search(index, request, Corpus::Memory, app.memory_enabled)
+            }
+            BatchOperation::Target(request) if index.targets_are_cached() => Self::Ready(
+                BatchItem::new("target", batch_target(index, &request, app.web.as_ref())),
+            ),
+            BatchOperation::Target(request) => Self::Target(request),
+            BatchOperation::Targets(request) => Self::Targets(request),
+            BatchOperation::Read(request) => Self::Read(request),
+        }
+    }
+
+    fn finish(self, index: &Snapshot, web: Option<&Url>, expires: Instant) -> BatchItem {
+        let (op, result) = match self {
+            Self::Ready(item) => return item,
+            Self::Search(op, search) => (
+                op,
+                index
+                    .search(search, web, expires)
+                    .map(BatchValue::Json)
+                    .map_err(ApiError::from_query),
+            ),
+            Self::Target(request) => ("target", batch_target(index, &request, web)),
+            Self::Targets(request) => (
+                "targets",
+                batch_target_ids(request)
+                    .and_then(|queries| target_results(index, &queries, web))
+                    .map(BatchValue::Targets),
+            ),
+            Self::Read(request) => (
+                "read",
+                request
+                    .validate()
+                    .and_then(|()| source_excerpt(index, &request, web))
+                    .map(BatchValue::Source),
+            ),
+        };
+        BatchItem::new(op, result)
+    }
 }
 
 async fn batch(
@@ -612,55 +697,32 @@ async fn batch(
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_batch_count"));
     }
     let expires = deadline(app.query_timeout_ms);
-    let memory_enabled = app.memory_enabled;
-    execute(app, false, move |index, web| {
-        let items: Vec<_> = request
-            .requests
-            .into_iter()
-            .map(|operation| {
-                let (op, result) = match operation {
-                    BatchOperation::Docs(request) => (
-                        "docs",
-                        batch_search(index, web, request, Corpus::Docs, memory_enabled, expires),
-                    ),
-                    BatchOperation::Memory(request) => (
-                        "memory",
-                        batch_search(index, web, request, Corpus::Memory, memory_enabled, expires),
-                    ),
-                    BatchOperation::Target(request) => (
-                        "target",
-                        target_id(&request.query)
-                            .and_then(|query| {
-                                index.target(query, web).map_err(ApiError::from_query)
-                            })
-                            .and_then(lookup_error)
-                            .map(BatchValue::Json),
-                    ),
-                    BatchOperation::Targets(request) => (
-                        "targets",
-                        batch_target_ids(request)
-                            .and_then(|queries| target_results(index, &queries, web))
-                            .map(BatchValue::Targets),
-                    ),
-                    BatchOperation::Read(request) => (
-                        "read",
-                        request
-                            .validate()
-                            .and_then(|()| source_excerpt(index, &request, web))
-                            .map(BatchValue::Source),
-                    ),
-                };
-                match result {
-                    Ok(result) => BatchItem::Found { op, result },
-                    Err(ApiError(status, error)) => BatchItem::Error {
-                        op,
-                        error,
-                        http_status: status.as_u16(),
-                    },
-                }
-            })
-            .collect();
-        Ok(items)
-    })
-    .await
+    let (index, stale) = active_snapshot(&app)?;
+    let permit = query_permit(&app)?;
+    let work: Vec<_> = request
+        .requests
+        .into_iter()
+        .map(|operation| BatchWork::prepare(operation, &index, &app))
+        .collect();
+    let ready = work
+        .iter()
+        .all(|operation| matches!(operation, BatchWork::Ready(_)));
+    let finish = move || {
+        let _permit = permit;
+        Json(QueryResult {
+            revision: index.revision.clone(),
+            stale,
+            result: work
+                .into_iter()
+                .map(|operation| operation.finish(&index, app.web.as_ref(), expires))
+                .collect::<Vec<_>>(),
+        })
+    };
+    if ready {
+        Ok(finish())
+    } else {
+        tokio::task::spawn_blocking(finish)
+            .await
+            .map_err(|_| ApiError::unavailable())
+    }
 }

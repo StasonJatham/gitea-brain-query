@@ -1,5 +1,26 @@
 # Performance
 
+## Cached batch scheduling
+
+Baseline `debdb5f` and the candidate ran with Rust 1.96 on the production Gitea host. Each isolated service used the same real repository revision and an already-built snapshot. An alternating four-run comparison verified the complete responses. Each warm run sent 3,000 requests per workload and concurrency level. Cold runs sent 1,500 requests per workload and level with the response cache disabled.
+
+A mixed batch resolved a catalog target, searched documents, and searched memory. Preparing results from the request's snapshot lets an entirely cached batch finish on the request thread. A cache miss or source read sends the remaining batch work to the blocking pool. The request keeps one concurrency permit and one revision throughout.
+
+| Workload | p50 before → after | p95 before → after | p99 before → after | Requests/s before → after | Service CPU before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cached mixed, 1 client | 0.088 → 0.066 ms | 0.129 → 0.120 ms | 0.163 → 0.148 ms | 10,451 → 13,658 | 50.0 → 33.3 μs/request |
+| Cached mixed, 4 clients | 0.351 → 0.327 ms | 0.636 → 0.614 ms | 0.939 → 0.789 ms | 10,539 → 11,401 | 45.0 → 35.0 μs/request |
+| Cached mixed, 8 clients | 0.661 → 0.652 ms | 1.230 → 1.291 ms | 1.538 → 1.699 ms | 11,167 → 11,193 | 45.0 → 33.3 μs/request |
+| Uncached mixed, 4 clients | 1.798 → 1.761 ms | 3.584 → 3.732 ms | 5.004 → 4.724 ms | 1,991 → 2,013 | 710 → 703 μs/request |
+
+The cached mixed workload sustained **1.31×** the throughput of the baseline with one client. Eight-client throughput was essentially flat, with higher tail latency. In the catalog-only workload, one-client throughput rose from 11,433 to 15,870 requests/s while four-client throughput fell from 15,609 to 12,336 requests/s. Uncached search remains dominated by SQLite.
+
+The single-client trace of 1,500 mixed batches showed **9,780 → 3,107** futex calls. A separate Heaptrack run recorded 154,038 → 153,687 allocation calls, including process startup and shutdown. Cached service peak RSS was about 10.8 MiB in both builds. Warm cache hits generated no read syscalls in the measured workload. Cold mixed reads at four clients averaged about 12.5 read syscalls per request in both builds.
+
+An optional profile-guided build trained on warm and cold requests from the same real corpus. Compared with the standard candidate, single-client cached mixed throughput rose from 13,474 to 14,876 requests/s. Cold four-client mixed throughput moved from 2,075 to 2,110 requests/s. The profile helped most on the warm workload and adds a corpus-dependent build step. Reported release results use standard Cargo builds. [Rust PGO instructions](https://doc.rust-lang.org/rustc/profile-guided-optimization.html)
+
+To reproduce, use the [release comparison harness](#reproduce-the-release-comparison) with a `batch` operation containing `target`, `docs`, and `memory` requests. Add a catalog-only `batch` and a single `docs` request as controls. Use `--clients 1 4 8` with the response cache enabled and `--clients 1 4` with it disabled. Run the syscall trace and allocation profile separately from the timing runs.
+
 ## Release comparison
 
 Baseline `85d69bd` and the optimized build used Rust 1.96 release mode on the same Linux Gitea host. Each isolated service indexed the same real repository revision. The benchmark checked complete responses against the baseline. The table shows medians of two runs per build, with 160 fresh CLI invocations per run.
