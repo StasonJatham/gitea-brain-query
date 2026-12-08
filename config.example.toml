@@ -1,0 +1,49 @@
+bind = "127.0.0.1:8080"
+index = "data/index.sqlite3"
+token_env = "BRAIN_QUERY_TOKEN"
+refresh_seconds = 30
+max_stale_seconds = 86400 # Set to 0 to refuse stale snapshots.
+request_timeout_seconds = 60
+query_timeout_ms = 250
+max_queries = 32
+
+# TLS is required if bind is changed to a non-loopback address.
+# [tls]
+# certificate = "/run/credentials/query.crt"
+# private_key = "/run/credentials/query.key"
+
+[sqlite]
+search_readers = 2
+search_cache_entries = 128
+hot_cache_seconds = 300
+cache_kib = 512
+mmap_mib = 0
+rank_cache_mib = 4 # Set to 0 to use native SQLite ranking for every query.
+
+# Use this on the Gitea host, with read access to this repository only.
+[source]
+kind = "git"
+git_dir = "/srv/gitea/gitea-repositories/example/knowledge.git"
+branch = "main"
+web_url = "https://gitea.example.org/example/knowledge"
+
+# For a remote Gitea instance, replace the entire [source] block with this.
+# [source]
+# kind = "gitea"
+# url = "https://gitea.example.org"
+# owner = "example"
+# repo = "knowledge"
+# branch = "main"
+# token_env = "BRAIN_GITEA_TOKEN" # Omit for a public repository.
+# archive_has_prefix = true    # Match Gitea's archive configuration.
+
+[include]
+documents = ["README.md", "docs"]
+# Index selected memory text and JSON Lines files separately.
+# memory = ["memory"]
+# Optional GitBrain-style catalog directories or files.
+# systems = "ops/catalog/systems"
+# access = "ops/catalog/access"
+max_file_bytes = 262144
+max_archive_bytes = 536870912
+max_entries = 50000

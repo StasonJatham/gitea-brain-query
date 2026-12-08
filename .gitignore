@@ -1,0 +1,12 @@
+/target/
+/config.toml
+/config.*.toml
+!/config.example.toml
+.env
+.env.*
+!.env.example
+/data/
+*.sqlite3*
+*.pem
+*.key
+__pycache__/
