@@ -79,11 +79,14 @@ pub enum Source {
 #[serde(default, deny_unknown_fields)]
 pub struct Include {
     pub documents: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_metadata: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub memory: Vec<String>,
     pub systems: Option<String>,
     pub access: Option<String>,
     pub max_file_bytes: usize,
+    pub max_document_metadata_bytes: usize,
     pub max_archive_bytes: u64,
     pub max_entries: usize,
 }
@@ -115,10 +118,12 @@ impl Default for Include {
     fn default() -> Self {
         Self {
             documents: vec!["README.md".into(), "docs".into()],
+            document_metadata: None,
             memory: Vec::new(),
             systems: None,
             access: None,
             max_file_bytes: 256 * 1024,
+            max_document_metadata_bytes: 2 * 1024 * 1024,
             max_archive_bytes: 512 * 1024 * 1024,
             max_entries: 50_000,
         }
@@ -186,7 +191,7 @@ impl Config {
     }
 
     pub fn identity(&self) -> Result<String> {
-        Ok(serde_json::to_string(&(2, &self.source, &self.include))?)
+        Ok(serde_json::to_string(&(3, &self.source, &self.include))?)
     }
 }
 
@@ -257,6 +262,7 @@ impl Include {
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.documents
             .iter()
+            .chain(&self.document_metadata)
             .chain(&self.memory)
             .chain(&self.systems)
             .chain(&self.access)
@@ -278,6 +284,10 @@ impl Include {
         ensure!(
             (1..=4 * 1024 * 1024).contains(&self.max_file_bytes),
             "invalid max_file_bytes"
+        );
+        ensure!(
+            (1..=16 * 1024 * 1024).contains(&self.max_document_metadata_bytes),
+            "invalid max_document_metadata_bytes"
         );
         ensure!(
             self.max_archive_bytes >= self.max_file_bytes as u64

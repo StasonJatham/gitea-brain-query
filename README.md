@@ -4,14 +4,15 @@ Give agents fast, authenticated search over a Git repository. The Rust service i
 
 ## Benchmark results
 
-| Workload | p95 latency |
-| --- | ---: |
-| Broad document search, 4,600 documents | **7.42 ms** |
-| Broad document search, 16,000 documents | **14.21 ms** |
-| Document search from a fresh CLI process | **90.01 ms** |
-| Memory search from a fresh CLI process | **89.91 ms** |
+| Per workflow | Direct Gitea API | Separate Rust CLI calls | Rust batch |
+| --- | ---: | ---: | ---: |
+| p95 latency | 125.45 ms | 16.22 ms | **5.58 ms** |
+| Mean client CPU time | 50.96 ms | 12.53 ms | **4.28 ms** |
+| Peak client RSS | 23.21 MiB | 7.84 MiB | **7.80 MiB** |
+| HTTP requests | 5 | 3 | **1** |
+| Raw Gitea response or Rust CLI output, mean tokens | 35,496 | 660 | **605** |
 
-Measured on Apple M4 over loopback. The 4,600-document run reached **3,872 queries/s** with **16.25 MiB** peak sampled service memory. [Full results](benchmarks/RESULTS.md)
+160 runs per mode on the live Gitea host, using real documents, memory and catalog records at the same commit. Direct requests used the live HTTPS endpoint. The Rust service ran on loopback. The direct client could reduce its output to 148 tokens when given the exact paths, line number and excerpts in advance. [Full results and methodology](benchmarks/RESULTS.md)
 
 ## Quick start
 
@@ -40,6 +41,6 @@ Use the same query token in the CLI environment. Set `BRAIN_QUERY_URL` to your H
 ./target/release/gitea-brain-query query status
 ```
 
-Write through normal Git commands. New content becomes searchable after it reaches the indexed branch and the next refresh completes.
+Use `query read` to open lines at a search result's commit and `query batch --stdin` to combine searches and lookups. Write through Git and use `query wait --revision SHA --timeout 20s` to wait for the accepted commit to become searchable.
 
 [Configuration and HTTP API](docs/configuration.md) · [MIT license](LICENSE)

@@ -11,13 +11,13 @@ use std::{
     path::Path,
     sync::{Arc, Mutex, RwLock, mpsc},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -34,10 +34,10 @@ use tokio::{
 };
 
 use crate::{
-    config::{Config, secret},
+    config::{Config, safe_path, secret},
     index::{
-        Builder, Corpus, Lookup, SearchKey, Snapshot, clean_staging, deadline, lock_index,
-        search_terms,
+        Builder, Corpus, Lookup, ReadLookup, SearchFilters, SearchKey, Snapshot, SourceExcerpt,
+        clean_staging, deadline, lock_index, search_terms, valid_date,
     },
     source::Upstream,
 };
@@ -92,6 +92,121 @@ impl Current {
 struct Search {
     query: String,
     limit: Option<u8>,
+    path: Option<String>,
+    authority: Option<String>,
+    target: Option<String>,
+    status: Option<String>,
+    since: Option<String>,
+}
+
+impl Search {
+    fn into_key(self, corpus: Corpus) -> Result<SearchKey, ApiError> {
+        let limit = self.limit.unwrap_or(5);
+        let invalid = ApiError(StatusCode::BAD_REQUEST, "invalid_search");
+        let path = self.path.map(|path| path.trim_end_matches('/').to_owned());
+        if self.query.len() > 256
+            || !(1..=20).contains(&limit)
+            || path.as_deref().is_some_and(|path| !safe_path(path))
+            || self.authority.as_deref().is_some_and(|authority| {
+                !matches!(
+                    authority,
+                    "current" | "historical" | "retired" | "reference" | "unclassified"
+                )
+            })
+            || [&self.target, &self.status]
+                .into_iter()
+                .flatten()
+                .any(|value| {
+                    value.is_empty() || value.len() > 256 || value.chars().any(char::is_control)
+                })
+            || self.since.as_deref().is_some_and(|date| !valid_date(date))
+            || (corpus == Corpus::Docs
+                && (self.target.is_some() || self.status.is_some() || self.since.is_some()))
+            || (corpus == Corpus::Memory && self.authority.is_some())
+        {
+            return Err(invalid);
+        }
+        let terms = search_terms(&self.query).ok_or(invalid)?;
+        Ok((
+            terms,
+            limit,
+            corpus,
+            SearchFilters {
+                path,
+                authority: self.authority,
+                target: self.target,
+                status: self.status,
+                since: self.since,
+            },
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadRequest {
+    path: String,
+    revision: String,
+    start_line: u32,
+    end_line: u32,
+}
+
+impl ReadRequest {
+    fn validate(&self) -> Result<(), ApiError> {
+        if !safe_path(&self.path) {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_source_path"));
+        }
+        if !matches!(self.revision.len(), 40 | 64)
+            || !self.revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_revision"));
+        }
+        if self.start_line == 0
+            || self.end_line < self.start_line
+            || self.end_line - self.start_line >= 100
+        {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_line_range"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum BatchOperation {
+    Docs(Search),
+    Memory(Search),
+    Target(TargetQuery),
+    Targets(BatchTargetQuery),
+    Read(ReadRequest),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchRequest {
+    requests: Vec<BatchOperation>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum BatchValue {
+    Json(Arc<RawValue>),
+    Targets(Vec<BatchLookup>),
+    Source(SourceExcerpt),
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum BatchItem {
+    Found {
+        op: &'static str,
+        result: BatchValue,
+    },
+    Error {
+        op: &'static str,
+        error: &'static str,
+        http_status: u16,
+    },
 }
 
 #[derive(Deserialize)]
@@ -153,14 +268,22 @@ fn main() -> Result<()> {
         println!("{}", cli::USAGE);
         return Ok(());
     }
+    if command == "--version" || command == "-V" {
+        println!("{}", cli::VERSION);
+        return Ok(());
+    }
     if command == "query" {
         let query = args
             .map(|arg| {
                 arg.into_string()
                     .map_err(|_| anyhow::anyhow!("query arguments must be UTF-8"))
             })
-            .collect::<Result<Vec<_>>>()?;
-        return cli::query(query);
+            .collect::<Result<Vec<_>>>();
+        if let Err(error) = query.and_then(cli::query) {
+            cli::report_error(&error);
+            std::process::exit(1);
+        }
+        return Ok(());
     }
     let path = if command == "serve" {
         args.next()
@@ -265,6 +388,11 @@ async fn serve(path: &Path) -> Result<()> {
         .route("/v1/docs", post(docs))
         .route("/v1/memory", post(memory_search))
         .route("/v1/target", post(target))
+        .route("/v1/read", post(read_document))
+        .route(
+            "/v1/batch",
+            post(batch).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .route(
             "/v1/targets",
             post(targets).layer(DefaultBodyLimit::max(32 * 1024)),
@@ -484,6 +612,13 @@ async fn status(State(app): State<Arc<App>>) -> Result<Json<serde_json::Value>, 
         "indexed_at": current.index.as_ref().map(|index| index.indexed_at),
         "last_checked_at": current.last_checked_at,
         "refresh_failed": current.refresh_failed,
+        "api_version": 1,
+        "capabilities": {
+            "read": true,
+            "batch": true,
+            "search_filters": true,
+            "memory": app.memory_enabled,
+        },
     })))
 }
 
@@ -500,15 +635,16 @@ fn active_snapshot(app: &App) -> Result<(Arc<Snapshot>, bool), ApiError> {
 
 async fn execute<T: Send + 'static>(
     app: Arc<App>,
-    query: impl FnOnce(&Snapshot, Option<&Url>) -> Result<T> + Send + 'static,
+    target_only: bool,
+    query: impl FnOnce(&Snapshot, Option<&Url>) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<Json<QueryResult<T>>, ApiError> {
     let (index, stale) = active_snapshot(&app)?;
     let permit = Arc::clone(&app.permits)
         .try_acquire_owned()
         .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "query_capacity"))?;
-    if index.targets_are_cached() {
+    if target_only && index.targets_are_cached() {
         let _permit = permit;
-        let result = query(&index, app.web.as_ref()).map_err(ApiError::from_query)?;
+        let result = query(&index, app.web.as_ref())?;
         return Ok(Json(QueryResult {
             revision: index.revision.clone(),
             stale,
@@ -517,7 +653,7 @@ async fn execute<T: Send + 'static>(
     }
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let result = query(&index, app.web.as_ref()).map_err(ApiError::from_query)?;
+        let result = query(&index, app.web.as_ref())?;
         Ok(Json(QueryResult {
             revision: index.revision.clone(),
             stale,
@@ -528,18 +664,36 @@ async fn execute<T: Send + 'static>(
     .map_err(|_| ApiError::unavailable())?
 }
 
+fn json_payload<T>(request: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+    request.map(|Json(payload)| payload).map_err(|error| {
+        let status = error.status();
+        let code = if status == StatusCode::PAYLOAD_TOO_LARGE {
+            "request_too_large"
+        } else {
+            "invalid_request"
+        };
+        ApiError(status, code)
+    })
+}
+
 async fn docs(
     State(app): State<Arc<App>>,
-    Json(request): Json<Search>,
+    request: Result<Json<Search>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
-    search_corpus(app, request, Corpus::Docs).await
+    search_corpus(app, json_payload(request)?, Corpus::Docs).await
 }
 
 async fn memory_search(
     State(app): State<Arc<App>>,
-    Json(request): Json<Search>,
+    request: Result<Json<Search>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
-    search_corpus(app, request, Corpus::Memory).await
+    search_corpus(app, json_payload(request)?, Corpus::Memory).await
+}
+
+fn empty_search() -> SearchResult {
+    serde_json::value::to_raw_value(&[] as &[u8])
+        .map(Arc::from)
+        .map_err(|error| ApiError::from_query(error.into()))
 }
 
 async fn search_corpus(
@@ -547,20 +701,11 @@ async fn search_corpus(
     request: Search,
     corpus: Corpus,
 ) -> Result<Json<QueryResult<Arc<RawValue>>>, ApiError> {
-    let limit = request.limit.unwrap_or(5);
-    if request.query.len() > 256 || !(1..=20).contains(&limit) {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_search"));
-    }
-    let terms =
-        search_terms(&request.query).ok_or(ApiError(StatusCode::BAD_REQUEST, "invalid_search"))?;
+    let search = request.into_key(corpus)?;
     let (index, stale) = active_snapshot(&app)?;
     let revision = index.revision.clone();
-    let search = (terms, limit, corpus);
     let result = if corpus == Corpus::Memory && !app.memory_enabled {
-        Arc::from(
-            serde_json::value::to_raw_value(&[] as &[u8])
-                .map_err(|error| ApiError::from_query(error.into()))?,
-        )
+        empty_search()?
     } else {
         match index.cached(&search) {
             Some(results) => results,
@@ -623,70 +768,202 @@ async fn share_search(app: Arc<App>, index: Arc<Snapshot>, key: FlightKey) -> Se
     result.as_ref().cloned().ok_or_else(ApiError::unavailable)?
 }
 
-async fn target(
-    State(app): State<Arc<App>>,
-    Json(request): Json<TargetQuery>,
-) -> Result<Response, ApiError> {
-    let query = request.query.trim();
+fn target_id(query: &str) -> Result<&str, ApiError> {
+    let query = query.trim();
     if query.is_empty() || query.len() > 256 {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_target"));
     }
-    let query = query.to_owned();
-    let Json(result) = execute(app, move |index, web| index.target(&query, web)).await?;
-    let error = match result.result {
-        Lookup::Found(target) => {
-            return Ok(Json(QueryResult {
-                result: target,
-                revision: result.revision,
-                stale: result.stale,
+    Ok(query)
+}
+
+fn lookup_error(result: Lookup) -> Result<Arc<RawValue>, ApiError> {
+    match result {
+        Lookup::Found(target) => Ok(target),
+        Lookup::Missing => Err(ApiError(StatusCode::NOT_FOUND, "target_not_found")),
+        Lookup::Ambiguous => Err(ApiError(StatusCode::CONFLICT, "ambiguous_target")),
+    }
+}
+
+async fn target(
+    State(app): State<Arc<App>>,
+    request: Result<Json<TargetQuery>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let request = json_payload(request)?;
+    let query = target_id(&request.query)?.to_owned();
+    let Json(response) = execute(app, true, move |index, web| {
+        index.target(&query, web).map_err(ApiError::from_query)
+    })
+    .await?;
+    match lookup_error(response.result) {
+        Ok(target) => Ok(Json(QueryResult {
+            result: target,
+            revision: response.revision,
+            stale: response.stale,
+        })
+        .into_response()),
+        Err(ApiError(status, code)) => Ok((
+            status,
+            Json(json!({
+                "error": code,
+                "revision": response.revision,
+                "stale": response.stale,
+            })),
+        )
+            .into_response()),
+    }
+}
+
+fn batch_target_ids(request: BatchTargetQuery) -> Result<Vec<String>, ApiError> {
+    if request.queries.is_empty() || request.queries.len() > 100 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_target_count"));
+    }
+    request
+        .queries
+        .into_iter()
+        .map(|query| {
+            let trimmed = target_id(&query)?;
+            Ok(if trimmed.len() == query.len() {
+                query
+            } else {
+                trimmed.to_owned()
             })
-            .into_response());
-        }
-        Lookup::Missing => (StatusCode::NOT_FOUND, "target_not_found"),
-        Lookup::Ambiguous => (StatusCode::CONFLICT, "ambiguous_target"),
-    };
-    Ok((
-        error.0,
-        Json(json!({
-            "error": error.1,
-            "revision": result.revision,
-            "stale": result.stale,
-        })),
-    )
-        .into_response())
+        })
+        .collect()
+}
+
+fn target_results(
+    index: &Snapshot,
+    queries: &[String],
+    web: Option<&Url>,
+) -> Result<Vec<BatchLookup>, ApiError> {
+    Ok(index
+        .targets(queries, web)
+        .map_err(ApiError::from_query)?
+        .into_iter()
+        .map(|entry| match lookup_error(entry) {
+            Ok(result) => BatchLookup::Found { result },
+            Err(ApiError(_, error)) => BatchLookup::Error { error },
+        })
+        .collect())
 }
 
 async fn targets(
     State(app): State<Arc<App>>,
-    Json(mut request): Json<BatchTargetQuery>,
+    request: Result<Json<BatchTargetQuery>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if request.queries.is_empty() || request.queries.len() > 100 {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_target_count"));
+    let queries = batch_target_ids(json_payload(request)?)?;
+    execute(app, true, move |index, web| {
+        target_results(index, &queries, web)
+    })
+    .await
+}
+
+fn source_excerpt(
+    index: &Snapshot,
+    request: &ReadRequest,
+    web: Option<&Url>,
+) -> Result<SourceExcerpt, ApiError> {
+    if !index.revision.eq_ignore_ascii_case(&request.revision) {
+        return Err(ApiError(StatusCode::CONFLICT, "revision_mismatch"));
     }
-    for query in &mut request.queries {
-        let trimmed = query.trim();
-        if trimmed.is_empty() || trimmed.len() > 256 {
-            return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_target"));
-        }
-        if trimmed.len() != query.len() {
-            *query = trimmed.to_owned();
-        }
+    match index
+        .read_document(&request.path, request.start_line, request.end_line, web)
+        .map_err(ApiError::from_query)?
+    {
+        ReadLookup::Found(excerpt) => Ok(excerpt),
+        ReadLookup::Missing => Err(ApiError(StatusCode::NOT_FOUND, "source_not_found")),
+        ReadLookup::Range => Err(ApiError(StatusCode::NOT_FOUND, "source_line_not_found")),
     }
-    execute(app, move |index, web| {
-        let results: Vec<_> = index
-            .targets(&request.queries, web)?
+}
+
+async fn read_document(
+    State(app): State<Arc<App>>,
+    request: Result<Json<ReadRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let request = json_payload(request)?;
+    request.validate()?;
+    execute(app, false, move |index, web| {
+        source_excerpt(index, &request, web)
+    })
+    .await
+}
+
+fn batch_search(
+    index: &Snapshot,
+    web: Option<&Url>,
+    request: Search,
+    corpus: Corpus,
+    memory_enabled: bool,
+    expires: Instant,
+) -> Result<BatchValue, ApiError> {
+    let search = request.into_key(corpus)?;
+    if corpus == Corpus::Memory && !memory_enabled {
+        return empty_search().map(BatchValue::Json);
+    }
+    index
+        .search(search, web, expires)
+        .map(BatchValue::Json)
+        .map_err(ApiError::from_query)
+}
+
+async fn batch(
+    State(app): State<Arc<App>>,
+    request: Result<Json<BatchRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let request = json_payload(request)?;
+    if !(1..=16).contains(&request.requests.len()) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_batch_count"));
+    }
+    let expires = deadline(app.query_timeout_ms);
+    let memory_enabled = app.memory_enabled;
+    execute(app, false, move |index, web| {
+        let items: Vec<_> = request
+            .requests
             .into_iter()
-            .map(|entry| match entry {
-                Lookup::Found(result) => BatchLookup::Found { result },
-                Lookup::Missing => BatchLookup::Error {
-                    error: "target_not_found",
-                },
-                Lookup::Ambiguous => BatchLookup::Error {
-                    error: "ambiguous_target",
-                },
+            .map(|operation| {
+                let (op, result) = match operation {
+                    BatchOperation::Docs(request) => (
+                        "docs",
+                        batch_search(index, web, request, Corpus::Docs, memory_enabled, expires),
+                    ),
+                    BatchOperation::Memory(request) => (
+                        "memory",
+                        batch_search(index, web, request, Corpus::Memory, memory_enabled, expires),
+                    ),
+                    BatchOperation::Target(request) => (
+                        "target",
+                        target_id(&request.query)
+                            .and_then(|query| {
+                                index.target(query, web).map_err(ApiError::from_query)
+                            })
+                            .and_then(lookup_error)
+                            .map(BatchValue::Json),
+                    ),
+                    BatchOperation::Targets(request) => (
+                        "targets",
+                        batch_target_ids(request)
+                            .and_then(|queries| target_results(index, &queries, web))
+                            .map(BatchValue::Targets),
+                    ),
+                    BatchOperation::Read(request) => (
+                        "read",
+                        request
+                            .validate()
+                            .and_then(|()| source_excerpt(index, &request, web))
+                            .map(BatchValue::Source),
+                    ),
+                };
+                match result {
+                    Ok(result) => BatchItem::Found { op, result },
+                    Err(ApiError(status, error)) => BatchItem::Error {
+                        op,
+                        error,
+                        http_status: status.as_u16(),
+                    },
+                }
             })
             .collect();
-        Ok(results)
+        Ok(items)
     })
     .await
 }

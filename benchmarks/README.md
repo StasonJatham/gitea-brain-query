@@ -6,6 +6,33 @@ See [benchmark results](RESULTS.md) for the published measurements. Run the comm
 cargo build --release --locked
 ```
 
+## Live Gitea API comparison
+
+Run the query service against the same Gitea branch as the direct client. Install PyYAML and tiktoken, and make the external `time` command available on `PATH`. Supply `BENCHMARK_GITEA_TOKEN` and `BRAIN_QUERY_TOKEN` through your secret store.
+
+Create a private JSON file with one or more workflows. Match each document and memory query to its expected first search hit. The direct client uses the known paths and line numbers to retrieve equivalent evidence at the same commit.
+
+```json
+[
+  {
+    "docs": {"query": "database recovery", "path": "docs/recovery.md", "title": "Database recovery", "excerpt": "Database recovery"},
+    "memory": {"query": "restore verification", "path": "memory/facts.jsonl", "line": 1, "field": "summary", "excerpt": "restore verification"},
+    "target": {"id": "database", "path": "catalog/systems/database.yaml", "name": "Database", "status": "active", "access_path": "catalog/access/database.yaml", "access_method": "ssh"}
+  }
+]
+```
+
+```sh
+python3 benchmarks/evidence_workflow.py \
+  --binary target/release/gitea-brain-query \
+  --scratch /path/to/disposable/storage --scenario-file /path/to/workflows.json \
+  --gitea-url https://gitea.example.org --gitea-repository team/knowledge \
+  --query-url https://query.example.org --gitea-branch main \
+  --samples 160 --rss-samples 24 --tokenizer o200k_base
+```
+
+Pass `--gitea-pid` and `--query-pid` to measure the corresponding processes when they are local. Reports contain aggregate timing, resource, and token counts. Keep your scenario file and credentials private.
+
 ## Synthetic benchmarks and verification
 
 ```sh

@@ -13,12 +13,12 @@ import time
 from benchmark import QUERY_TOKEN, accept, fixture, git, ready, request, service, wait_for
 
 
-def cli(binary, port, *args, token=QUERY_TOKEN):
+def cli(binary, port, *args, token=QUERY_TOKEN, payload=None):
     return subprocess.run(
         [binary, "query", *args],
         env=dict(os.environ, BRAIN_QUERY_URL=f"http://127.0.0.1:{port}",
                  BRAIN_QUERY_TOKEN=token, BRAIN_QUERY_TIMEOUT_MS="900"),
-        timeout=2, capture_output=True,
+        input=payload, timeout=2, capture_output=True,
     )
 
 
@@ -48,7 +48,8 @@ def run(args, root):
     ledger = folder / "history.jsonl"
     initial = [
         {"id": f"entry-{i:05d}", "summary": f"Memorykey{i:05d} checkpoint recovery verified.",
-         "scope": ["example"], "ignored": "privatefixturemarker"}
+         "scope": {"target": "system-0"}, "date": "2026-01-02",
+         "status": "active" if i == 0 else "deprecated", "ignored": "privatefixturemarker"}
         for i in range(args.memory_records)
     ]
 
@@ -57,10 +58,18 @@ def run(args, root):
 
     write(initial)
     (folder / "handoff.md").write_text("# Handoff\n\nhandoffsignature confirmed\n")
-    first = accept(work, "Add synthetic memory files")
+    authority_source = "docs/00-deployment.md"
+    (work / authority_source).write_text("# Deployment guide\n\nFixtureapproval is ready.\n")
+    (work / "docs" / "01-history.md").write_text("# Deployment history\n\nFixtureapproval from an earlier release.\n")
+    (work / "document-metadata.json").write_text(json.dumps({"documents": [
+        {"path": authority_source, "authority": "canonical instructions"},
+        {"path": "docs/01-history.md", "authority": "historical"},
+    ]}))
+    first = accept(work, "Add synthetic memory files and document authority")
     source = (f'kind = "git"\ngit_dir = {json.dumps(str(bare))}\nbranch = "main"\n'
               'web_url = "https://gitea.example.org/fixture/knowledge"')
     include = ('documents = ["README.md", "docs"]\nmemory = ["memory"]\n'
+               'document_metadata = "document-metadata.json"\n'
                'systems = "catalog/systems"\naccess = "catalog/access"\n')
 
     with service(args.binary, root / "server", source, "", include=include) as (port, _):
@@ -80,6 +89,51 @@ def run(args, root):
         assert query(args.binary, port, "memory", "privatefixturemarker")["result"] == []
         assert query(args.binary, port, "docs", "memorykey00000")["result"] == []
         assert query(args.binary, port, "memory", "lookupkey00000")["result"] == []
+
+        assert state["capabilities"]["batch"] and state["capabilities"]["read"]
+        help_result = cli(args.binary, port, "docs", "--help", token="not-authorized")
+        assert help_result.returncode == 0 and b"--authority" in help_result.stdout
+        version = subprocess.run([args.binary, "--version"], capture_output=True, timeout=2)
+        assert version.returncode == 0 and b"gitea-brain-query" in version.stdout
+
+        docs_args = ("docs", "fixtureapproval", "--path", "docs", "--authority", "current")
+        matched_docs = query(args.binary, port, *docs_args)["result"]
+        assert [(hit["path"], hit["authority"]) for hit in matched_docs] == [(authority_source, "current")]
+        memory_args = ("memory", "checkpoint recovery", "--target", "system-0",
+                       "--status", "active", "--since", "2026-01-02")
+        matched_memory = query(args.binary, port, *memory_args)["result"]
+        assert len(matched_memory) == 1
+        assert matched_memory[0]["status"] == "active" and "system-0" in matched_memory[0]["targets"]
+        excerpt = query(args.binary, port, "read", authority_source, "--at", first, "--lines", "3:3")
+        assert excerpt["result"]["text"] == "Fixtureapproval is ready.\n", excerpt
+
+        def failed_read(path, revision, lines, error):
+            result = cli(args.binary, port, "read", path, "--at", revision, "--lines", lines)
+            assert result.returncode and not result.stdout
+            assert json.loads(result.stderr)["error"] == error, result
+
+        for denied_path in ("memory/history.jsonl", "private/notes.md", "document-metadata.json",
+                            "catalog/systems/system-0.yaml"):
+            failed_read(denied_path, first, "1:1", "source_not_found")
+        failed_read(authority_source, first, "99:100", "source_line_not_found")
+
+        mixed = cli(args.binary, port, "batch", "--stdin", payload=json.dumps({"requests": [
+            {"op": "docs", "query": "fixtureapproval", "path": "docs", "authority": "current"},
+            {"op": "memory", "query": "checkpoint recovery", "target": "system-0", "status": "active",
+             "since": "2026-01-02"},
+            {"op": "target", "query": "system-0"},
+            {"op": "read", "path": authority_source, "revision": first, "start_line": 3, "end_line": 3},
+            {"op": "target", "query": "not-a-fixture-target"},
+        ]}).encode())
+        assert mixed.returncode == 0, mixed.stderr
+        batch = json.loads(mixed.stdout)
+        assert batch["revision"] == first and not batch["stale"]
+        assert [item["op"] for item in batch["result"]] == ["docs", "memory", "target", "read", "target"]
+        assert batch["result"][0]["result"] == matched_docs
+        assert batch["result"][1]["result"] == matched_memory
+        assert batch["result"][2]["result"]["id"] == "system-0"
+        assert batch["result"][3]["result"] == excerpt["result"]
+        assert batch["result"][4] == {"op": "target", "error": "target_not_found", "http_status": 404}
 
         branch = "agent/add-handoff"
         git("-C", work, "switch", "-c", branch)
@@ -119,6 +173,10 @@ def run(args, root):
         assert new["result"][0]["url"].endswith(
             f"/commit/{second}/memory/history.jsonl#L{args.memory_records + 1}"
         )
+        waited = query(args.binary, port, "wait", "--revision", second, "--timeout", "1s")
+        assert waited["revision"] == second and waited["ready"] and not waited["stale"]
+        failed_read(authority_source, first, "1:1", "revision_mismatch")
+
 
         if not args.skip_recovery:
             verified_content = ledger.read_text()

@@ -39,6 +39,9 @@ web_url = "https://gitea.example.org/example/knowledge"
 
 [include]
 documents = ["README.md", "docs"]
+# Optional JSON manifest with documents containing path and authority.
+# document_metadata = "index-manifest.json"
+# max_document_metadata_bytes = 2097152
 # Index selected memory text and JSON Lines files separately.
 # memory = ["memory"]
 # Optional GitBrain-style catalog directories or files.

@@ -1,13 +1,18 @@
-use std::io::{BufRead, BufReader, Read};
+use std::{
+    collections::BTreeSet,
+    io::{BufRead, BufReader, Read},
+};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Transaction, params};
 use serde_json::Value;
 
-pub fn insert_text(tx: &Transaction<'_>, path: &str, title: &str, body: &str) -> Result<()> {
+use crate::index::valid_date;
+
+pub fn insert_text(tx: &Transaction<'_>, path: &str, title: &str, body: &str) -> Result<i64> {
     tx.prepare_cached("INSERT INTO memory VALUES (?, ?, ?, NULL)")?
         .execute(params![title, path, body])?;
-    Ok(())
+    Ok(tx.last_insert_rowid())
 }
 
 pub fn insert_records(
@@ -95,6 +100,74 @@ pub fn insert_records(
             }
         }
         insert.execute(params![title, path, text, line])?;
+        insert_metadata(tx, tx.last_insert_rowid(), &value)?;
         records += 1;
     }
+}
+
+fn insert_metadata(tx: &Transaction<'_>, record: i64, value: &Value) -> Result<()> {
+    let status = label(&value["status"]);
+    let date = [
+        "date",
+        "recorded_at",
+        "created_at",
+        "observed_at",
+        "timestamp",
+        "updated_at",
+    ]
+    .into_iter()
+    .filter_map(|field| label(&value[field]))
+    .find_map(|value| {
+        let day = value.get(..10)?;
+        (valid_date(day) && matches!(value.as_bytes().get(10), None | Some(b'T' | b't' | b' ')))
+            .then_some(day)
+    });
+    let mut targets = BTreeSet::new();
+    for item in [
+        &value["target"],
+        &value["targets"],
+        &value["scope"]["target"],
+        &value["scope"]["targets"],
+    ] {
+        collect_targets(item, &mut targets);
+    }
+    if status.is_none() && date.is_none() && targets.is_empty() {
+        return Ok(());
+    }
+    let encoded_targets = (!targets.is_empty())
+        .then(|| serde_json::to_string(&targets))
+        .transpose()?;
+    tx.prepare_cached("INSERT INTO memory_metadata VALUES (?, ?, ?, ?)")?
+        .execute(params![record, status, date, encoded_targets])?;
+    let mut insert =
+        tx.prepare_cached("INSERT OR IGNORE INTO memory_target(target, record) VALUES (?, ?)")?;
+    for target in targets {
+        insert.execute(params![target, record])?;
+    }
+    Ok(())
+}
+
+fn collect_targets<'a>(item: &'a Value, targets: &mut BTreeSet<&'a str>) {
+    match item {
+        Value::String(_) => targets.extend(label(item)),
+        Value::Array(values) => {
+            for value in values {
+                collect_targets(value, targets);
+            }
+        }
+        Value::Object(object) => {
+            for key in ["id", "target", "targets"] {
+                if let Some(value) = object.get(key) {
+                    collect_targets(value, targets);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn label(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|value| {
+        !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+    })
 }

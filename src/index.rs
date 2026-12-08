@@ -15,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use lru::LruCache;
 use reqwest::Url;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use tempfile::NamedTempFile;
 use yaml_serde::Value;
@@ -27,6 +27,17 @@ const SCHEMA: &str = "
     CREATE TABLE meta (identity TEXT NOT NULL, revision TEXT NOT NULL, indexed_at INTEGER NOT NULL) STRICT;
     CREATE VIRTUAL TABLE docs USING fts5(title, path, body, tokenize='unicode61 remove_diacritics 2');
     CREATE VIRTUAL TABLE memory USING fts5(title, path, body, line UNINDEXED, tokenize='unicode61 remove_diacritics 2');
+    CREATE TABLE source (
+        path TEXT PRIMARY KEY, docs_id INTEGER UNIQUE, memory_id INTEGER,
+        authority TEXT NOT NULL DEFAULT 'unclassified'
+    ) WITHOUT ROWID, STRICT;
+    CREATE TABLE memory_metadata (
+        record INTEGER PRIMARY KEY, status TEXT COLLATE NOCASE, date TEXT, targets TEXT
+    ) STRICT;
+    CREATE TABLE memory_target (
+        target TEXT NOT NULL COLLATE NOCASE, record INTEGER NOT NULL,
+        PRIMARY KEY(target, record)
+    ) WITHOUT ROWID, STRICT;
     CREATE TABLE target (
         id TEXT PRIMARY KEY, path TEXT NOT NULL, name TEXT, status TEXT, kind TEXT,
         cluster TEXT, namespace TEXT, verified_at TEXT
@@ -44,7 +55,16 @@ pub enum Corpus {
     Memory,
 }
 
-pub type SearchKey = (String, u8, Corpus);
+#[derive(Debug, Clone, Default, Eq, Hash, PartialEq)]
+pub struct SearchFilters {
+    pub path: Option<String>,
+    pub authority: Option<String>,
+    pub target: Option<String>,
+    pub status: Option<String>,
+    pub since: Option<String>,
+}
+
+pub type SearchKey = (String, u8, Corpus, SearchFilters);
 
 type SearchCache = Mutex<LruCache<SearchKey, HotResult>>;
 
@@ -73,6 +93,31 @@ struct Document {
     url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     line: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authority: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    targets: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SourceExcerpt {
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub total_lines: u32,
+    pub text: String,
+    pub truncated: bool,
+    pub url: Option<String>,
+}
+
+pub enum ReadLookup {
+    Found(SourceExcerpt),
+    Missing,
+    Range,
 }
 
 #[derive(Serialize)]
@@ -243,13 +288,14 @@ impl Snapshot {
         web: Option<&Url>,
         deadline: Instant,
     ) -> Result<Arc<RawValue>> {
-        let (_, limit, corpus) = key;
+        let (_, limit, corpus, ref filters) = key;
         if let Some(result) = self.cached(&key) {
             return Ok(result);
         }
-        let precomputed = match corpus {
-            Corpus::Docs => self.rank.top(&key.0, limit, deadline),
-            Corpus::Memory => None,
+        let filtered = *filters != SearchFilters::default();
+        let precomputed = match (corpus, filtered) {
+            (Corpus::Docs, false) => self.rank.top(&key.0, limit, deadline),
+            _ => None,
         };
         let mut reader = self.search_reader()?;
         if let Some(result) = self.cached(&key) {
@@ -269,11 +315,41 @@ impl Snapshot {
                     "WITH best(rowid, score) AS MATERIALIZED (
                         SELECT rowid, bm25(memory, 5.0, 3.0, 1.0, 0.0) AS score
                         FROM memory WHERE memory MATCH ?1
+                          AND (?3 IS NULL OR memory.path = ?3 OR instr(memory.path, ?3 || '/') = 1)
+                          AND (?4 IS NULL OR (
+                               SELECT status FROM memory_metadata WHERE record = memory.rowid
+                              ) = ?4 COLLATE NOCASE)
+                          AND (?5 IS NULL OR EXISTS (
+                               SELECT 1 FROM memory_target WHERE record = memory.rowid AND target = ?5
+                              ))
+                          AND (?6 IS NULL OR (
+                               SELECT date FROM memory_metadata WHERE record = memory.rowid
+                              ) >= ?6)
                         ORDER BY score, rowid LIMIT ?2
                      )
                      SELECT memory.title, memory.path,
-                            substr(snippet(memory, 2, '', '', '…', 20), 1, 320), memory.line
-                     FROM best CROSS JOIN memory WHERE memory.rowid = best.rowid AND memory MATCH ?1
+                            substr(snippet(memory, 2, '', '', '…', 20), 1, 320), memory.line,
+                            memory_metadata.status, memory_metadata.date, memory_metadata.targets
+                     FROM best CROSS JOIN memory
+                     LEFT JOIN memory_metadata ON memory_metadata.record = memory.rowid
+                     WHERE memory.rowid = best.rowid AND memory MATCH ?1
+                     ORDER BY best.score, best.rowid",
+                    rusqlite::types::Value::Integer(i64::from(limit)),
+                    None,
+                ),
+                (Corpus::Docs, _) if filtered => (
+                    "WITH best(rowid, score) AS MATERIALIZED (
+                        SELECT docs.rowid, bm25(docs, 5.0, 3.0, 1.0) AS score
+                        FROM docs JOIN source ON source.docs_id = docs.rowid
+                        WHERE docs MATCH ?1
+                          AND (?3 IS NULL OR source.path = ?3 OR instr(source.path, ?3 || '/') = 1)
+                          AND (?4 IS NULL OR source.authority = ?4)
+                        ORDER BY score, docs.rowid LIMIT ?2
+                     )
+                     SELECT docs.title, docs.path, substr(snippet(docs, 2, '', '', '…', 20), 1, 320),
+                            source.authority
+                     FROM best CROSS JOIN docs JOIN source ON source.docs_id = docs.rowid
+                     WHERE docs.rowid = best.rowid AND docs MATCH ?1
                      ORDER BY best.score, best.rowid",
                     rusqlite::types::Value::Integer(i64::from(limit)),
                     None,
@@ -285,16 +361,20 @@ impl Snapshot {
                           AND +rowid IN (SELECT value FROM json_each(?2))
                         ORDER BY score, rowid LIMIT ?3
                      )
-                     SELECT docs.title, docs.path, substr(snippet(docs, 2, '', '', '…', 20), 1, 320)
-                     FROM best CROSS JOIN docs WHERE docs.rowid = best.rowid AND docs MATCH ?1
+                     SELECT docs.title, docs.path, substr(snippet(docs, 2, '', '', '…', 20), 1, 320),
+                            source.authority
+                     FROM best CROSS JOIN docs JOIN source ON source.docs_id = docs.rowid
+                     WHERE docs.rowid = best.rowid AND docs MATCH ?1
                      ORDER BY best.score, best.rowid",
                     rusqlite::types::Value::Text(serde_json::to_string(&candidates.rowids)?),
                     Some(limit),
                 ),
                 (Corpus::Docs, Some(candidates)) => (
                     "WITH best(rowid, seq) AS (SELECT value, CAST(key AS INTEGER) FROM json_each(?2))
-                     SELECT docs.title, docs.path, substr(snippet(docs, 2, '', '', '…', 20), 1, 320)
-                     FROM best CROSS JOIN docs WHERE docs.rowid = best.rowid AND docs MATCH ?1
+                     SELECT docs.title, docs.path, substr(snippet(docs, 2, '', '', '…', 20), 1, 320),
+                            source.authority
+                     FROM best CROSS JOIN docs JOIN source ON source.docs_id = docs.rowid
+                     WHERE docs.rowid = best.rowid AND docs MATCH ?1
                      ORDER BY best.seq",
                     rusqlite::types::Value::Text(serde_json::to_string(&candidates.rowids)?),
                     None,
@@ -305,8 +385,10 @@ impl Snapshot {
                         FROM docs WHERE docs MATCH ?1
                         ORDER BY score, rowid LIMIT ?2
                      )
-                     SELECT docs.title, docs.path, substr(snippet(docs, 2, '', '', '…', 20), 1, 320)
-                     FROM best CROSS JOIN docs WHERE docs.rowid = best.rowid AND docs MATCH ?1
+                     SELECT docs.title, docs.path, substr(snippet(docs, 2, '', '', '…', 20), 1, 320),
+                            source.authority
+                     FROM best CROSS JOIN docs JOIN source ON source.docs_id = docs.rowid
+                     WHERE docs.rowid = best.rowid AND docs MATCH ?1
                      ORDER BY best.score, best.rowid",
                     rusqlite::types::Value::Integer(i64::from(limit)),
                     None,
@@ -314,25 +396,63 @@ impl Snapshot {
             };
             let mut statement = reader.prepare_cached(sql)?;
             let decode = |row: &rusqlite::Row<'_>| {
-                Ok(Document {
+                let mut document = Document {
                     title: row.get(0)?,
                     path: row.get(1)?,
                     snippet: row.get(2)?,
                     url: None,
-                    line: match corpus {
-                        Corpus::Docs => None,
-                        Corpus::Memory => row.get(3)?,
-                    },
-                })
+                    line: None,
+                    authority: None,
+                    status: None,
+                    date: None,
+                    targets: None,
+                };
+                match corpus {
+                    Corpus::Docs => document.authority = row.get(3)?,
+                    Corpus::Memory => {
+                        document.line = row.get(3)?;
+                        document.status = row.get(4)?;
+                        document.date = row.get(5)?;
+                        document.targets = row
+                            .get::<_, Option<String>>(6)?
+                            .as_deref()
+                            .map(serde_json::from_str)
+                            .transpose()
+                            .map_err(|error| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    6,
+                                    rusqlite::types::Type::Text,
+                                    Box::new(error),
+                                )
+                            })?;
+                    }
+                }
+                Ok(document)
             };
-            let mut documents = match final_limit {
-                Some(limit) => statement
-                    .query_map(params![key.0, selector, limit], decode)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?,
-                None => statement
-                    .query_map(params![key.0, selector], decode)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            let rows = match (corpus, filtered, final_limit) {
+                (Corpus::Memory, _, _) => statement.query_map(
+                    params![
+                        key.0,
+                        selector,
+                        filters.path,
+                        filters.status,
+                        filters.target,
+                        filters.since
+                    ],
+                    decode,
+                )?,
+                (Corpus::Docs, true, _) => statement.query_map(
+                    params![key.0, selector, filters.path, filters.authority],
+                    decode,
+                )?,
+                (Corpus::Docs, false, Some(limit)) => {
+                    statement.query_map(params![key.0, selector, limit], decode)?
+                }
+                (Corpus::Docs, false, None) => {
+                    statement.query_map(params![key.0, selector], decode)?
+                }
             };
+            let mut documents = rows.collect::<rusqlite::Result<Vec<_>>>()?;
             for doc in &mut documents {
                 doc.url = link(web, &self.revision, &doc.path)?;
                 if let (Some(url), Some(line)) = (&mut doc.url, doc.line) {
@@ -357,6 +477,75 @@ impl Snapshot {
             );
         }
         Ok(result)
+    }
+
+    pub fn read_document(
+        &self,
+        path: &str,
+        start_line: u32,
+        end_line: u32,
+        web: Option<&Url>,
+    ) -> Result<ReadLookup> {
+        const MAX_EXCERPT_BYTES: usize = 16 * 1024;
+        if !safe_path(path) {
+            return Ok(ReadLookup::Missing);
+        }
+        if start_line == 0 || end_line < start_line {
+            return Ok(ReadLookup::Range);
+        }
+        let body: Option<String> = self
+            .search_reader()?
+            .prepare_cached(
+                "SELECT coalesce(docs.body, memory.body)
+                 FROM source
+                 LEFT JOIN docs ON docs.rowid = source.docs_id
+                 LEFT JOIN memory ON memory.rowid = source.memory_id
+                 WHERE source.path = ?",
+            )?
+            .query_row([path], |row| row.get(0))
+            .optional()?;
+        let Some(body) = body else {
+            return Ok(ReadLookup::Missing);
+        };
+        let mut text = String::new();
+        let mut shown_end = start_line;
+        let mut total_lines = 0;
+        let mut truncated = false;
+        for line in body.split_inclusive('\n') {
+            total_lines += 1;
+            if total_lines < start_line || total_lines > end_line || truncated {
+                continue;
+            }
+            let mut take = (MAX_EXCERPT_BYTES - text.len()).min(line.len());
+            while !line.is_char_boundary(take) {
+                take -= 1;
+            }
+            if take > 0 {
+                text.push_str(&line[..take]);
+                shown_end = total_lines;
+            }
+            truncated = take < line.len();
+        }
+        if total_lines < start_line {
+            return Ok(ReadLookup::Range);
+        }
+        let mut url = link(web, &self.revision, path)?;
+        if let Some(url) = &mut url {
+            use std::fmt::Write as _;
+            write!(url, "#L{start_line}")?;
+            if shown_end > start_line {
+                write!(url, "-L{shown_end}")?;
+            }
+        }
+        Ok(ReadLookup::Found(SourceExcerpt {
+            path: path.to_owned(),
+            start_line,
+            end_line: shown_end,
+            total_lines,
+            text,
+            truncated: truncated || end_line > total_lines,
+            url,
+        }))
     }
 
     pub fn cached(&self, key: &SearchKey) -> Option<Arc<RawValue>> {
@@ -585,6 +774,7 @@ impl Builder {
             memories: 0,
         };
         let mut access_count = 0;
+        let mut document_metadata = None;
         let mut prefix = None;
         let mut body = Vec::new();
         for (index, entry) in archive.entries()?.enumerate() {
@@ -626,10 +816,14 @@ impl Builder {
                 )?;
                 continue;
             }
-            if entry.size() > include.max_file_bytes as u64 {
+            let max_bytes = match scope {
+                Scope::DocumentMetadata => include.max_document_metadata_bytes,
+                _ => include.max_file_bytes,
+            };
+            if entry.size() > max_bytes as u64 {
                 ensure!(
                     matches!(scope, Scope::Document | Scope::MemoryText),
-                    "catalog record exceeds size limit: {path}"
+                    "index metadata or catalog record exceeds size limit: {path}"
                 );
                 continue;
             }
@@ -642,18 +836,36 @@ impl Builder {
                         continue;
                     };
                     let title = document_title(&path, text);
-                    if matches!(scope, Scope::Document) {
-                        insert_doc(&tx, &path, title, text)?;
+                    let docs_id = if matches!(scope, Scope::Document) {
                         counts.documents += 1;
-                    }
-                    if is_memory_path(include, &path) {
+                        Some(insert_doc(&tx, &path, title, text)?)
+                    } else {
+                        None
+                    };
+                    let memory_id = if is_memory_path(include, &path) {
                         ensure!(
                             counts.memories < include.max_entries,
                             "memory index exceeds record limit"
                         );
-                        memory::insert_text(&tx, &path, title, text)?;
                         counts.memories += 1;
-                    }
+                        Some(memory::insert_text(&tx, &path, title, text)?)
+                    } else {
+                        None
+                    };
+                    tx.prepare_cached(
+                        "INSERT INTO source(path, docs_id, memory_id) VALUES (?, ?, ?)",
+                    )?
+                    .execute(params![path, docs_id, memory_id])?;
+                }
+                Scope::DocumentMetadata => {
+                    ensure!(
+                        document_metadata.is_none(),
+                        "multiple document metadata entries"
+                    );
+                    document_metadata = Some(
+                        serde_json::from_slice::<DocumentMetadata>(&body)
+                            .with_context(|| format!("invalid document metadata {path}"))?,
+                    );
                 }
                 Scope::MemoryRecords => continue,
                 Scope::System => {
@@ -669,6 +881,21 @@ impl Builder {
             }
         }
         io::copy(archive.into_inner(), &mut io::sink())?;
+        if let Some(path) = &include.document_metadata {
+            let metadata = document_metadata
+                .with_context(|| format!("configured document metadata is missing: {path}"))?;
+            let mut authority = tx.prepare_cached(
+                "UPDATE source SET authority = ? WHERE path = ? AND docs_id IS NOT NULL",
+            )?;
+            for doc in metadata.documents {
+                if safe_path(&doc.path) {
+                    authority.execute(params![
+                        normalize_authority(doc.authority.as_deref()),
+                        doc.path
+                    ])?;
+                }
+            }
+        }
         ensure!(
             include.systems.is_none() || counts.systems > 0,
             "configured system catalog has no indexable records"
@@ -715,6 +942,7 @@ impl Builder {
 
 enum Scope {
     Document,
+    DocumentMetadata,
     MemoryText,
     MemoryRecords,
     System,
@@ -722,6 +950,9 @@ enum Scope {
 }
 
 fn archive_scope(include: &Include, path: &str) -> Option<Scope> {
+    if include.document_metadata.as_deref() == Some(path) {
+        return Some(Scope::DocumentMetadata);
+    }
     let extension = path.rsplit_once('.')?.1;
     match extension.to_ascii_lowercase().as_str() {
         "md" | "markdown" | "txt" | "rst" | "adoc"
@@ -771,10 +1002,40 @@ fn document_title<'a>(path: &'a str, body: &'a str) -> &'a str {
         .map_or(title, |(end, _)| &title[..end])
 }
 
-fn insert_doc(tx: &Transaction<'_>, path: &str, title: &str, body: &str) -> Result<()> {
+fn insert_doc(tx: &Transaction<'_>, path: &str, title: &str, body: &str) -> Result<i64> {
     tx.prepare_cached("INSERT INTO docs VALUES (?, ?, ?)")?
         .execute(params![title, path, body])?;
-    Ok(())
+    Ok(tx.last_insert_rowid())
+}
+
+#[derive(Deserialize)]
+struct DocumentMetadata {
+    documents: Vec<DocumentAuthority>,
+}
+
+#[derive(Deserialize)]
+struct DocumentAuthority {
+    path: String,
+    authority: Option<String>,
+}
+
+fn normalize_authority(authority: Option<&str>) -> &'static str {
+    match authority
+        .and_then(|label| {
+            label
+                .trim()
+                .split(|ch: char| !ch.is_ascii_alphanumeric())
+                .next()
+        })
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("canonical" | "current") => "current",
+        Some("historical") => "historical",
+        Some("retired") => "retired",
+        Some("reference") => "reference",
+        _ => "unclassified",
+    }
 }
 
 fn insert_system(tx: &Transaction<'_>, path: &str, body: &[u8]) -> Result<()> {
@@ -886,6 +1147,35 @@ pub fn search_terms(query: &str) -> Option<String> {
     (!expression.is_empty()).then_some(expression)
 }
 
+pub fn valid_date(date: &str) -> bool {
+    let bytes = date.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || ![&bytes[..4], &bytes[5..7], &bytes[8..]]
+            .into_iter()
+            .flatten()
+            .all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let [Ok(year), Ok(month), Ok(day)] = [
+        date[..4].parse::<u16>(),
+        date[5..7].parse(),
+        date[8..].parse(),
+    ] else {
+        return false;
+    };
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year.is_multiple_of(400) || year.is_multiple_of(4) && !year.is_multiple_of(100) => 29,
+        2 => 28,
+        _ => 0,
+    };
+    year > 0 && (1..=days).contains(&day)
+}
+
 pub fn deadline(timeout_ms: u64) -> Instant {
     Instant::now() + Duration::from_millis(timeout_ms)
 }
@@ -893,6 +1183,220 @@ pub fn deadline(timeout_ms: u64) -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture(path: &Path, include: &Include, files: &[(&str, &str)]) -> Result<Snapshot> {
+        let mut archive = tar::Builder::new(Vec::new());
+        for (path, body) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(body.len() as u64);
+            header.set_cksum();
+            archive.append_data(&mut header, path, body.as_bytes())?;
+        }
+        let archive = archive.into_inner()?;
+        let mut builder = Builder::new(path)?;
+        builder.populate(
+            &mut archive.as_slice(),
+            false,
+            include,
+            "fixture",
+            "revision",
+            1,
+        )?;
+        builder.publish(path, "fixture", &Sqlite::default(), None)
+    }
+
+    fn matches(
+        snapshot: &Snapshot,
+        corpus: Corpus,
+        filters: SearchFilters,
+    ) -> Result<serde_json::Value> {
+        let search = ("\"quartz\"".into(), 1, corpus, filters);
+        Ok(serde_json::from_str(
+            snapshot.search(search, None, deadline(500))?.get(),
+        )?)
+    }
+
+    #[test]
+    fn indexed_knowledge_filters_run_before_the_limit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let include = Include {
+            documents: vec!["guides".into()],
+            document_metadata: Some("inventory.json".into()),
+            max_file_bytes: 128,
+            ..Include::default()
+        };
+        let snapshot = fixture(
+            &temp.path().join("index.sqlite3"),
+            &include,
+            &[
+                ("guides/topic/old.md", "# Quartz quartz quartz\n"),
+                ("guides/topics/near.md", "# Quartz quartz\n"),
+                ("guides/topic/new.md", "# Notes\nA quartz reference.\n"),
+                ("guides/plain.md", "# Notes\nQuartz."),
+                (
+                    "inventory.json",
+                    r#"{"documents":[
+                    {"path":"guides/topic/old.md","authority":"historical evidence"},
+                    {"path":"guides/topics/near.md","authority":"canonical"},
+                    {"path":"guides/topic/new.md","authority":"canonical guidance"},
+                    {"path":"guides/plain.md","authority":"unrecognized"}
+                ]}"#,
+                ),
+            ],
+        )?;
+        let default = matches(&snapshot, Corpus::Docs, SearchFilters::default())?;
+        assert_eq!(default[0]["path"], "guides/topic/old.md");
+        assert_eq!(default[0]["authority"], "historical");
+        let filtered = matches(
+            &snapshot,
+            Corpus::Docs,
+            SearchFilters {
+                path: Some("guides/topic".into()),
+                authority: Some("current".into()),
+                ..SearchFilters::default()
+            },
+        )?;
+        assert_eq!(filtered[0]["path"], "guides/topic/new.md");
+        assert_eq!(filtered[0]["authority"], "current");
+        let unclassified = matches(
+            &snapshot,
+            Corpus::Docs,
+            SearchFilters {
+                path: Some("guides/plain.md".into()),
+                authority: Some("unclassified".into()),
+                ..SearchFilters::default()
+            },
+        )?;
+        assert_eq!(unclassified[0]["path"], "guides/plain.md");
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_memory_filters_use_structured_fields() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let include = Include {
+            documents: vec![],
+            memory: vec!["memory".into()],
+            ..Include::default()
+        };
+        let snapshot = fixture(
+            &temp.path().join("index.sqlite3"),
+            &include,
+            &[
+                (
+                    "memory/log.jsonl",
+                    concat!(
+                        "{\"title\":\"Quartz quartz quartz\",\"status\":\"draft\",\"date\":\"2025-02-01\",\"target\":\"station-a\"}\n",
+                        "{\"title\":\"Quartz quartz\",\"status\":\"accepted\",\"date\":\"2024-02-28\",\"target\":\"station-a\"}\n",
+                        "{\"title\":\"Quartz notes\",\"status\":\"Accepted\",\"created_at\":\"2024-02-29T10:00:00Z\",\"scope\":{\"target\":{\"id\":\"station-a\"},\"targets\":[\"station-b\"]}}\n",
+                        "{\"title\":\"Quartz quartz quartz quartz\",\"status\":\"accepted\",\"date\":\"2025-02-01\",\"summary\":\"station-a\"}\n"
+                    ),
+                ),
+                ("memory/plain.txt", "Quartz notes for station-a."),
+            ],
+        )?;
+        for target in ["STATION-A", "station-b"] {
+            let filtered = matches(
+                &snapshot,
+                Corpus::Memory,
+                SearchFilters {
+                    path: Some("memory".into()),
+                    status: Some("accepted".into()),
+                    target: Some(target.into()),
+                    since: Some("2024-02-29".into()),
+                    ..SearchFilters::default()
+                },
+            )?;
+            assert_eq!(filtered[0]["path"], "memory/log.jsonl");
+            assert_eq!(filtered[0]["line"], 3);
+            assert_eq!(filtered[0]["status"], "Accepted");
+            assert_eq!(filtered[0]["date"], "2024-02-29");
+            assert_eq!(
+                filtered[0]["targets"],
+                serde_json::json!(["station-a", "station-b"])
+            );
+        }
+        assert!(valid_date("2000-02-29"));
+        assert!(!valid_date("1900-02-29"));
+        assert!(!valid_date("2024-02-30"));
+        assert!(!valid_date("2024-０-1"));
+        Ok(())
+    }
+
+    #[test]
+    fn excerpts_are_exact_and_limited_to_indexed_text() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let include = Include {
+            documents: vec!["docs".into()],
+            memory: vec!["memory".into()],
+            systems: Some("catalog".into()),
+            document_metadata: Some("inventory.json".into()),
+            ..Include::default()
+        };
+        let oversized_line = "界".repeat(10_000);
+        let snapshot = fixture(
+            &temp.path().join("index.sqlite3"),
+            &include,
+            &[
+                ("docs/a guide.md", "first\r\nsecond\r\nthird"),
+                ("docs/long.md", &oversized_line),
+                ("memory/plain.txt", "plain notes\n"),
+                ("memory/raw.jsonl", "{\"summary\":\"raw record\"}\n"),
+                ("catalog/system.yaml", "metadata: {id: sample}"),
+                ("inventory.json", r#"{"documents":[]}"#),
+                ("excluded.md", "hidden text"),
+            ],
+        )?;
+        let web = Url::parse("https://example.com/fixture")?;
+        let ReadLookup::Found(passage) =
+            snapshot.read_document("docs/a guide.md", 2, 4, Some(&web))?
+        else {
+            anyhow::bail!("expected indexed source passage");
+        };
+        assert_eq!(passage.text, "second\r\nthird");
+        assert_eq!(passage.start_line, 2);
+        assert_eq!(passage.end_line, 3);
+        assert_eq!(passage.total_lines, 3);
+        assert!(passage.truncated);
+        assert_eq!(
+            passage.url.as_deref(),
+            Some("https://example.com/fixture/src/commit/revision/docs/a%20guide.md#L2-L3")
+        );
+        let ReadLookup::Found(passage) = snapshot.read_document("docs/long.md", 1, 1, None)? else {
+            anyhow::bail!("expected bounded source passage");
+        };
+        assert!(passage.truncated);
+        assert_eq!(passage.text.len(), 16_383);
+        assert_eq!(passage.text, oversized_line[..16_383]);
+        let ReadLookup::Found(passage) = snapshot.read_document("memory/plain.txt", 1, 1, None)?
+        else {
+            anyhow::bail!("expected plain text memory");
+        };
+        assert_eq!(passage.text, "plain notes\n");
+        assert!(!passage.truncated);
+        assert!(matches!(
+            snapshot.read_document("memory/plain.txt", 2, 2, None)?,
+            ReadLookup::Range
+        ));
+        for excluded in [
+            "memory/raw.jsonl",
+            "catalog/system.yaml",
+            "inventory.json",
+            "excluded.md",
+            "docs",
+            "../excluded.md",
+        ] {
+            assert!(
+                matches!(
+                    snapshot.read_document(excluded, 1, 1, None)?,
+                    ReadLookup::Missing
+                ),
+                "{excluded}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn search_terms_are_quoted_and_canonicalized() {
@@ -924,8 +1428,13 @@ mod tests {
             .search_cache
             .as_ref()
             .context("missing search cache")?;
-        let old = ("old".to_owned(), 5, Corpus::Docs);
-        let fresh = ("fresh".to_owned(), 5, Corpus::Docs);
+        let old = ("old".to_owned(), 5, Corpus::Docs, SearchFilters::default());
+        let fresh = (
+            "fresh".to_owned(),
+            5,
+            Corpus::Docs,
+            SearchFilters::default(),
+        );
         {
             let mut cache = cache.lock().expect("lock test cache");
             cache.put(
