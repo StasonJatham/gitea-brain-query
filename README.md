@@ -1,20 +1,22 @@
 # Gitea Brain Query
 
-Give agents fast, authenticated search over a Git repository. The Rust service indexes one branch in SQLite and returns short results linked to the exact commit.
+Give your agent fast, authenticated access to runbooks, decisions, and memory stored in Git. Ask for what you need and get a short excerpt with its file, line range, and commit.
+
+A Rust service indexes a branch in SQLite whenever it changes. Queries use that index, so agents can search and read evidence without cloning the repository or downloading full files. Batch related lookups into one request and keep writing through Git. Point the service at a Gitea API or a local bare repository.
 
 ## Benchmark results
 
-120 reads of real repository data per client. Both clients received the same file, commit, and line range and printed identical JSON.
+120 pinned reads per client on a live Gitea host, using real repository data. Both clients printed identical JSON for the same file, commit, and lines.
 
 | Per pinned read | Direct Gitea API + extraction | Rust CLI `--compact` |
 | --- | ---: | ---: |
-| Tokens returned to the agent | 250 | 250 |
-| Raw HTTP response tokens | 3,033 | 317 |
-| p95 latency | 64.17 ms | 4.62 ms |
+| p95 latency | 64.17 ms | **4.62 ms** |
 | Mean client CPU | 38.96 ms | 2.28 ms |
 | Peak client memory | 23.74 MiB | 8.43 MiB |
+| Raw HTTP response tokens | 3,033 | 317 |
+| Tokens returned to the agent | 250 | 250 |
 
-Gitea used its live HTTPS route. Rust used HTTPS on the same host over loopback. [Methodology](benchmarks/RESULTS.md)
+The direct client used Gitea’s routed HTTPS endpoint. The Rust client used loopback HTTPS on the same host. [Methodology and compact search results](benchmarks/RESULTS.md)
 
 ## Quick start
 
@@ -27,26 +29,25 @@ cargo build --release --locked
 cp config.example.toml config.toml
 ```
 
-Set `[source]` to a bare Git repository or your Gitea instance. Choose paths under `[include]` and add `memory = ["memory"]` for memory search. Export `BRAIN_QUERY_TOKEN` from your secret store, then start the service.
+Set `[source]` to your bare repository or use the Gitea API example in the config. Set `[include].documents` to the files and directories to search, then load a shared `BRAIN_QUERY_TOKEN` from your secret store. For a private Gitea API source, also supply `BRAIN_GITEA_TOKEN` as shown in the example.
 
 ```sh
 ./target/release/gitea-brain-query serve config.toml
 ```
 
-## Query from an agent
-
-Use the same query token in the CLI environment. Set `BRAIN_QUERY_URL` to your HTTPS endpoint when connecting remotely.
+In a second terminal, load the same query token and run:
 
 ```sh
-./target/release/gitea-brain-query query --compact docs "database recovery" --limit 5
-./target/release/gitea-brain-query query memory "deployment rollback" --limit 5
 ./target/release/gitea-brain-query query status
+./target/release/gitea-brain-query query --compact docs "database recovery" --limit 3
 ```
 
-Use `query read` to open lines at a search result's commit and `query batch --stdin` to combine searches and lookups. Write through Git and use `query wait --revision SHA --timeout 20s` to wait for the accepted commit to become searchable.
+`status` shows when the first index is ready. For remote clients, set `BRAIN_QUERY_URL` to your HTTPS endpoint. [Configuration and HTTP API](docs/configuration.md)
 
-## Development
+## Query from an agent
 
-Run `cargo test --locked` for unit tests. The development guide covers CI checks and release-binary testing. [Development guide](docs/development.md)
+Put the built binary on the agent’s `PATH` and give its tool environment the query URL and token. Copy the [agent skill](.agents/skills/gitea-brain-query/SKILL.md) with its containing folder to your agent’s skills directory. Codex loads it from `.agents/skills/gitea-brain-query/` in the workspace.
 
-[Configuration and HTTP API](docs/configuration.md) · [MIT license](LICENSE)
+The skill teaches the agent to search first, open only the relevant lines at the indexed commit, and check when a Git write becomes searchable.
+
+[Development](docs/development.md) · [MIT license](LICENSE)

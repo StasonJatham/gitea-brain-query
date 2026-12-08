@@ -1,16 +1,10 @@
-# Benchmark harness
+# Reproduce the benchmarks
 
-See [benchmark results](RESULTS.md) for the published measurements. Run the commands below from the repository root with Python 3.12 or newer and an existing writable scratch directory.
-
-```sh
-cargo build --release --locked
-```
+Build with `cargo build --release --locked`. Run from the repository root with Python 3.12+ and a writable scratch directory. [Published results](RESULTS.md)
 
 ## Matched pinned-read comparison
 
-Run the query service against the same revision as Gitea. Set `BENCHMARK_GITEA_TOKEN` and `BRAIN_QUERY_TOKEN` from your secret store. Install tiktoken and put the external `time` command on `PATH`.
-
-Create a private JSON file with paths and line ranges from your repository. Use a range of document sizes.
+Point both clients at the same indexed commit. Install tiktoken and put the external `time` on `PATH`. Supply `BENCHMARK_GITEA_TOKEN` and `BRAIN_QUERY_TOKEN` through your secret store. Create a private JSON scenario file with line ranges from documents of different sizes.
 
 ```json
 [{"path":"docs/recovery.md","start_line":2,"end_line":12}]
@@ -24,13 +18,11 @@ python3 benchmarks/pinned_read.py \
   --query-url https://query.example.org --samples 120 --rss-samples 24
 ```
 
-The harness checks that both clients emit identical excerpts and provenance. It counts the raw Gitea response separately from the extracted client output.
+The harness checks equality of the excerpts and counts HTTP response tokens and client output tokens separately.
 
 ## Search workflow with known source paths
 
-Run the query service against the same Gitea branch as the direct client. Install PyYAML and tiktoken, and make the external `time` command available on `PATH`. Supply `BENCHMARK_GITEA_TOKEN` and `BRAIN_QUERY_TOKEN` through your secret store.
-
-Create a private JSON file with one or more workflows. Match each document and memory query to its expected first search hit. The direct client needs paths, lines, and excerpts in advance. Use this harness to verify the evidence and measure the two workflows separately.
+Use the same Gitea branch and setup as above, plus PyYAML. Give the harness a private JSON file with the expected first hit for each query. The direct client uses the supplied source paths and excerpts.
 
 ```json
 [
@@ -51,44 +43,15 @@ python3 benchmarks/evidence_workflow.py \
   --samples 160 --rss-samples 24 --tokenizer o200k_base
 ```
 
-Pass `--gitea-pid` and `--query-pid` to measure the corresponding processes when they are local. Reports contain aggregate timing, resource, and token counts. Keep your scenario file and credentials private.
+Measure local server processes with `--gitea-pid` and `--query-pid`.
 
-## Synthetic benchmarks and verification
+## Other harnesses
 
-```sh
-python3 benchmarks/benchmark.py \
-  --binary target/release/gitea-brain-query \
-  --scratch /path/to/disposable/storage --requests 600
-```
+| Script | Use |
+| --- | --- |
+| `benchmark.py` | Synthetic throughput and refresh checks. Use `--requests 0` for functional checks or `--settings` to test different TOML settings. |
+| `compare.py` | Compare two binaries using `--before` and `--after` for broad searches and batched targets. |
+| `live_release.py` | Compare two builds on real repository data with response equivalence checks. [Commands](../PERFORMANCE.md#reproduce-the-release-comparison) |
+| `audit_benchmark.py`, `audit_allocations.py` | Compare two binaries on public corpora. The allocation harness uses macOS profiling tools. |
 
-This creates a disposable bare Git repository, a mock authenticated Gitea API and a loopback service. It reports latency, throughput, refresh time, archive traffic, index size and RSS. Use `--requests 0` for functional checks only, or pass `--settings` with additional TOML to compare configurations.
-
-The Git-to-query integration check also reports indexing delay and CLI latency. [Development checks](../docs/development.md#run-the-checks)
-
-## Compare two builds
-
-For the public-corpus runs, use bare checkouts of the [Rust Book](https://github.com/rust-lang/book) at `c976903459e37407cfa6964530ea3469957b3549` and the [Kubernetes website](https://github.com/kubernetes/website) at `91e8a7cbcdccfc9139b4fcd967b16710e3fb7f50`. Pin each checkout's `main` ref and fetch the selected document blobs before running in direct Git mode.
-
-```sh
-python3 benchmarks/audit_benchmark.py \
-  --baseline /path/to/before \
-  --binary target/release/gitea-brain-query \
-  --scratch /path/to/disposable/storage \
-  --book /path/to/book.git --kubernetes /path/to/kubernetes-website.git
-```
-
-Add `--profile` on macOS to collect a CPU sample and heap snapshot. Use `--tuning mmap_mib=64` to repeat the run with memory mapping. For separate macOS allocation measurements:
-
-```sh
-python3 benchmarks/audit_allocations.py \
-  --baseline /path/to/before --binary target/release/gitea-brain-query \
-  --scratch /path/to/disposable/storage --book /path/to/book.git
-```
-
-To compare broad-search concurrency and batched targets:
-
-```sh
-python3 benchmarks/compare.py \
-  --before /path/to/old/binary --after target/release/gitea-brain-query \
-  --scratch /path/to/disposable/storage --groups 100
-```
+Use `--help` for script options. For the public-corpus runs, use bare repositories of the [Rust Book](https://github.com/rust-lang/book) at `c976903459e37407cfa6964530ea3469957b3549` and [Kubernetes website](https://github.com/kubernetes/website) at `91e8a7cbcdccfc9139b4fcd967b16710e3fb7f50` with `main` and the selected blobs available locally. [Development checks](../docs/development.md#run-the-checks)
