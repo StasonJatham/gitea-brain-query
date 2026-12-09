@@ -398,11 +398,11 @@ impl QueryClient {
         let full_read = endpoint == "read-full";
         if full_read
             && status.is_success()
-            && !response
+            && response
                 .headers()
                 .get(header::CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.split(';').next() == Some("text/plain"))
+                .is_none_or(|value| value.split(';').next() != Some("text/plain"))
         {
             return Err(QueryError::new(
                 "invalid_response",
