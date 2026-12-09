@@ -29,6 +29,7 @@ pub const USAGE: &str = "Usage:
   gitea-brain-query query targets ID [ID ...]
   gitea-brain-query query status
   gitea-brain-query query read PATH --at REV --lines START:END
+  gitea-brain-query query read PATH --at REV --full
   gitea-brain-query query batch --stdin
   gitea-brain-query query wait --revision SHA --timeout 20s
   gitea-brain-query query --compact [--snippet-chars N] COMMAND [ARGS]
@@ -89,6 +90,7 @@ impl QueryError {
             "revision_mismatch",
             "source_line_not_found",
             "source_not_found",
+            "source_too_large",
             "target_not_found",
             "unauthorized",
         ];
@@ -190,11 +192,21 @@ pub fn query(args: Vec<String>) -> Result<()> {
     }
 
     let command = parse(args)?;
+    let full_read = matches!(&command, Command::Request("read-full", _));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| QueryError::new("invalid_configuration", "cannot initialize query client"))?;
     let response = runtime.block_on(execute(command))?;
+    if full_read {
+        std::str::from_utf8(&response)
+            .map_err(|_| QueryError::new("invalid_response", "invalid UTF-8 from query service"))?;
+        io::stdout()
+            .lock()
+            .write_all(&response)
+            .map_err(|_| QueryError::new("output_error", "cannot write query output"))?;
+        return Ok(());
+    }
     let output = match compact {
         Some(limit) => {
             let mut response: Value = serde_json::from_slice(&response).map_err(|_| {
@@ -290,7 +302,8 @@ fn help(args: &[String]) -> Option<&'static str> {
         "status" => Some("Usage: gitea-brain-query query status"),
         "read" => Some(
             "Usage: gitea-brain-query query read PATH --at REV --lines START:END\n\
-             \nLine numbers are 1-based and inclusive. Each range can contain up to 100 lines.",
+             Usage: gitea-brain-query query read PATH --at REV --full\n\
+             \nRanges are 1-based and inclusive, up to 100 lines. --full returns raw text up to 256 KiB.",
         ),
         "batch" => Some(
             "Usage: gitea-brain-query query batch --stdin\n\
@@ -382,8 +395,27 @@ impl QueryClient {
             .await
             .map_err(|error| QueryError::from_transport(&error))?;
         let status = response.status();
+        let full_read = endpoint == "read-full";
+        if full_read
+            && status.is_success()
+            && !response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.split(';').next() == Some("text/plain"))
+        {
+            return Err(QueryError::new(
+                "invalid_response",
+                "expected a plain-text source response",
+            )
+            .into());
+        }
         let limit = if status.is_success() {
-            MAX_REPLY_BYTES
+            if full_read {
+                crate::index::MAX_FULL_READ_BYTES
+            } else {
+                MAX_REPLY_BYTES
+            }
         } else {
             4096
         };
@@ -506,6 +538,20 @@ fn parse(args: &[String]) -> Result<Command> {
         ("status", []) => Ok(Command::Request("status", None)),
         ("read", [path, options @ ..]) => {
             ensure!(safe_path(path), "source path must be repository-relative");
+            let full_revision = match options {
+                [at, revision, full] if at == "--at" && full == "--full" => Some(revision),
+                [full, at, revision] if at == "--at" && full == "--full" => Some(revision),
+                _ => None,
+            };
+            if let Some(revision) = full_revision {
+                return Ok(Command::Request(
+                    "read-full",
+                    Some(json!({
+                        "path": path,
+                        "revision": parse_revision(revision)?,
+                    })),
+                ));
+            }
             let (revision, lines) = required_options(
                 options,
                 "--at",

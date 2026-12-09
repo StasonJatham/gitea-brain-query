@@ -90,6 +90,8 @@ pub struct SourceExcerpt {
     pub url: Option<String>,
 }
 
+pub(crate) const MAX_FULL_READ_BYTES: usize = 256 * 1024;
+
 pub enum ReadLookup {
     Found(SourceExcerpt),
     Missing,
@@ -469,18 +471,7 @@ impl Snapshot {
         if start_line == 0 || end_line < start_line {
             return Ok(ReadLookup::Range);
         }
-        let body: Option<String> = self
-            .search_reader()?
-            .prepare_cached(
-                "SELECT coalesce(docs.body, memory.body)
-                 FROM source
-                 LEFT JOIN docs ON docs.rowid = source.docs_id
-                 LEFT JOIN memory ON memory.rowid = source.memory_id
-                 WHERE source.path = ?",
-            )?
-            .query_row([path], |row| row.get(0))
-            .optional()?;
-        let Some(body) = body else {
+        let Some(body) = self.document_body(path)? else {
             return Ok(ReadLookup::Missing);
         };
         let mut text = String::new();
@@ -522,6 +513,24 @@ impl Snapshot {
             truncated: truncated || end_line > total_lines,
             url,
         }))
+    }
+
+    pub(crate) fn document_body(&self, path: &str) -> Result<Option<String>> {
+        if !safe_path(path) {
+            return Ok(None);
+        }
+        let body = self
+            .search_reader()?
+            .prepare_cached(
+                "SELECT coalesce(docs.body, memory.body)
+                 FROM source
+                 LEFT JOIN docs ON docs.rowid = source.docs_id
+                 LEFT JOIN memory ON memory.rowid = source.memory_id
+                 WHERE source.path = ?",
+            )?
+            .query_row([path], |row| row.get(0))
+            .optional()?;
+        Ok(body)
     }
 
     pub fn cached(&self, key: &SearchKey) -> Option<Arc<RawValue>> {

@@ -23,6 +23,7 @@ Use `Authorization: Bearer <query token>` for `/v1/` routes. Health routes `GET 
 | `POST /v1/memory` | `query`, optional `limit`, `path`, `target`, `status`, `since` |
 | `POST /v1/target`, `POST /v1/targets` | `query` for one ID, `queries` for an array |
 | `POST /v1/read` | `path`, `revision`, `start_line`, `end_line` |
+| `POST /v1/read-full` | `path`, `revision`. Returns the indexed UTF-8 file as plain text, up to 256 KiB. |
 | `POST /v1/batch` | `requests` array with up to 16 operations on one snapshot |
 | `GET /v1/status` | No body |
 

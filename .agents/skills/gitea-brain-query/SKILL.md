@@ -22,6 +22,9 @@ Use `gitea-brain-query` from `PATH`. The client reads `BRAIN_QUERY_URL` (default
 
    On `revision_mismatch`, search again to get the active revision. If pinned reads are unavailable, open the exact file at that commit through Git or Gitea.
 
+   For the entire indexed file, run `gitea-brain-query query read PATH --at REV --full`.
+   It returns raw UTF-8 text up to 256 KiB from that revision.
+
 3. Combine independent lookups when the server supports batching.
 
    ```sh

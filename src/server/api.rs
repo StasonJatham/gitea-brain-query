@@ -21,8 +21,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use crate::{
     config::{Config, safe_path},
     index::{
-        Corpus, Lookup, ReadLookup, SearchFilters, SearchKey, Snapshot, SourceExcerpt, deadline,
-        search_terms, valid_date,
+        Corpus, Lookup, MAX_FULL_READ_BYTES, ReadLookup, SearchFilters, SearchKey, Snapshot,
+        SourceExcerpt, deadline, search_terms, valid_date,
     },
 };
 
@@ -69,6 +69,7 @@ pub(super) fn router(app: Arc<App>) -> Router {
         .route("/v1/memory", post(memory_search))
         .route("/v1/target", post(target))
         .route("/v1/read", post(read_document))
+        .route("/v1/read-full", post(read_full_document))
         .route(
             "/v1/batch",
             post(batch).layer(DefaultBodyLimit::max(32 * 1024)),
@@ -153,14 +154,7 @@ struct ReadRequest {
 
 impl ReadRequest {
     fn validate(&self) -> Result<(), ApiError> {
-        if !safe_path(&self.path) {
-            return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_source_path"));
-        }
-        if !matches!(self.revision.len(), 40 | 64)
-            || !self.revision.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_revision"));
-        }
+        validate_source(&self.path, &self.revision)?;
         if self.start_line == 0
             || self.end_line < self.start_line
             || self.end_line - self.start_line >= 100
@@ -169,6 +163,24 @@ impl ReadRequest {
         }
         Ok(())
     }
+}
+
+fn validate_source(path: &str, revision: &str) -> Result<(), ApiError> {
+    if !safe_path(path) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_source_path"));
+    }
+    if !matches!(revision.len(), 40 | 64) || !revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_revision"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FullReadRequest {
+    path: String,
+    revision: String,
 }
 
 #[derive(Deserialize)]
@@ -333,6 +345,7 @@ async fn status(State(app): State<Arc<App>>) -> Result<Json<serde_json::Value>, 
         "api_version": 1,
         "capabilities": {
             "read": true,
+            "read_full": true,
             "batch": true,
             "search_filters": true,
             "memory": app.memory_enabled,
@@ -578,14 +591,20 @@ async fn targets(
     .await
 }
 
+fn require_revision(index: &Snapshot, revision: &str) -> Result<(), ApiError> {
+    if index.revision.eq_ignore_ascii_case(revision) {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::CONFLICT, "revision_mismatch"))
+    }
+}
+
 fn source_excerpt(
     index: &Snapshot,
     request: &ReadRequest,
     web: Option<&Url>,
 ) -> Result<SourceExcerpt, ApiError> {
-    if !index.revision.eq_ignore_ascii_case(&request.revision) {
-        return Err(ApiError(StatusCode::CONFLICT, "revision_mismatch"));
-    }
+    require_revision(index, &request.revision)?;
     match index
         .read_document(&request.path, request.start_line, request.end_line, web)
         .map_err(ApiError::from_query)?
@@ -606,6 +625,27 @@ async fn read_document(
         source_excerpt(index, &request, web)
     })
     .await
+}
+
+async fn read_full_document(
+    State(app): State<Arc<App>>,
+    request: Result<Json<FullReadRequest>, JsonRejection>,
+) -> Result<String, ApiError> {
+    let request = json_payload(request)?;
+    validate_source(&request.path, &request.revision)?;
+    let Json(response) = execute(app, false, move |index, _| {
+        require_revision(index, &request.revision)?;
+        let text = index
+            .document_body(&request.path)
+            .map_err(ApiError::from_query)?
+            .ok_or(ApiError(StatusCode::NOT_FOUND, "source_not_found"))?;
+        if text.len() > MAX_FULL_READ_BYTES {
+            return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "source_too_large"));
+        }
+        Ok(text)
+    })
+    .await?;
+    Ok(response.result)
 }
 
 fn prepare_batch_search(
